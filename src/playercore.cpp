@@ -15,7 +15,13 @@ using A = AudioFstream;
 
 namespace {
 const int64_t INF_SAMPLES = INT64_MAX / 4;
-const double FIFO_STEADY = 241.0, FIFO_BAND = 256.0;   // section 4.3a, FIFO health
+// FIFO health (section 4.3a, 1amfwm7qc41). libsoxr 0.1.3 needs 241 input frames ahead, and its halving
+// stages, one more each time the created ratio passes 2, 4, 8, need 241 + 360 (2^n - 1): 241, 601, 1321
+// (vr32.c: 240 frames for the first stage, 2 x + 120 for each next one). At 96 and 192 kHz the ratio is
+// exactly 2 or 4 and u moves it across, so the queue steps between two healthy levels: a band from the
+// lowest to the highest, not one value. SoxrFeeding.FifoLevelsByFileRate watches these numbers.
+const double FIFO_FIRST = 241.0, FIFO_STAGE = 360.0, FIFO_MARGIN = 256.0;
+const double FIFO_STILL_OUT_S = 1.0;                    // the second line, this much sound after the restart
 const int SETTLE_PERIODS = 3;
 const double RESYNC_MS = 80.0;                          // D3
 const int RESYNC_PERIODS = 3;
@@ -62,6 +68,9 @@ PlayerCore::PlayerCore(AudioFstream& engine, unsigned outRate, unsigned periodFr
 {
     rNom_ = engine_.getSampleRate() > 0 && outRate_ > 0 ? (double)engine_.getSampleRate() / outRate_ : 1.0;
     T_ = outRate_ > 0 ? (double)period_ / outRate_ : 0.0;
+    const int stages = std::max(0, (int)std::floor(std::log2(rNom_ * A::SOXR_RATIO_HEADROOM)));
+    fifoLo_ = FIFO_FIRST - FIFO_MARGIN;
+    fifoHi_ = FIFO_FIRST + FIFO_STAGE * (std::pow(2.0, stages) - 1.0) + FIFO_MARGIN;
     modeWord_.store((uint64_t)A::LoopMode::PENDING);
     day_.fn = &mtcToLocalDay;
 }
@@ -107,6 +116,8 @@ void PlayerCore::applyOsc(const OscEvent& e, const A::LiveCtx& ctx)
             engine_.clearSeekFailed();
             followingMtc_ = true;                         // in every column (T4)
             setKind(A::StartKind::REVEAL);
+            // a follow repeated while it plays or seeks starts nothing
+            if ((ps != A::Ps::PLAY && ps != A::Ps::SEEKING) || engine_.cancelFading()) allowFifoRestart();
             if (ps == A::Ps::PASTEND) {
                 if (engine_.reenable(ctx.target)) setKind(A::StartKind::REENABLE);
             }
@@ -175,7 +186,7 @@ void PlayerCore::applyOsc(const OscEvent& e, const A::LiveCtx& ctx)
         lastLoopArgs_[0] = passes; lastLoopArgs_[1] = num; lastLoopArgs_[2] = den;
         engine_.setLoop(passes, num, den);
         if (ps == A::Ps::PASTEND && live_.live()) {
-            if (engine_.reenable(ctx.target)) setKind(A::StartKind::REENABLE);
+            if (engine_.reenable(ctx.target)) { setKind(A::StartKind::REENABLE); allowFifoRestart(); }
         }
         break;
     }
@@ -224,6 +235,7 @@ bool PlayerCore::resolvePendingOffset()
     // pending set the start's kind after the latch: keep it, do not relabel it
     // OFFSET (review finding 1)
     engine_.clearSeekFailed();
+    allowFifoRestart();
     if (kindSeq_ == pendKindSeq_) setKind(A::StartKind::OFFSET);
     if (!live_.live()) return true;                       // HOLD by E7/E8: the condition starts it later
     target_ = computeTarget(lastNowNs_);
@@ -253,6 +265,7 @@ void PlayerCore::drainEngineEvents()
                 e10_ = 0;
                 loop_.resetFilter();
                 starts_++;
+                behindLogged_ = false;
             {
                 // the snap's start event: a cache start at sample 0 reporting its positive target
                 const bool snapped = snapStart_ && f.type == A::EvType::CACHE_START;
@@ -270,7 +283,9 @@ void PlayerCore::drainEngineEvents()
                 }
                 break;
             }
-            case A::EvType::HANDOVER_LATE: push(LogEvent::HANDOVER_LATE, f.a, f.b); break;
+            case A::EvType::HANDOVER_LATE:
+                push(LogEvent::HANDOVER_LATE, f.a, f.b, (int64_t)engine_.getSampleRate(), 0, 0, 0, f.kind);
+                break;
             case A::EvType::END: push(LogEvent::END, f.a); break;
             case A::EvType::SEEK_FAILED: push(LogEvent::SEEK_FAILED, f.a); break;
             case A::EvType::WRAP_FAILED: push(LogEvent::WRAP_FAILED); break;
@@ -307,6 +322,7 @@ void PlayerCore::callback(float* out, unsigned frames, int64_t nowNs, long headM
     }
     if (ed.returned) {
         setKind(A::StartKind::RETURN);
+        allowFifoRestart();
         invalidLogged_ = false;
         push(LogEvent::MTC_RETURN);
     }
@@ -378,6 +394,7 @@ void PlayerCore::callback(float* out, unsigned frames, int64_t nowNs, long headM
                     e10_ = 0;
                     resyncs_++;
                     push(LogEvent::RESYNC, (int64_t)std::llround(eMs), target_ * 1000 / engine_.getSampleRate());
+                    allowFifoRestart();
                     engine_.start(target_, A::StartKind::CORRECTION);
                 }
             } else {
@@ -387,10 +404,19 @@ void PlayerCore::callback(float* out, unsigned frames, int64_t nowNs, long headM
         } else {
             loop_.hold();                                 // SUSPENDED: u frozen, I kept
         }
+        if (!fifoRestartAllowed_) playedSinceFifo_ += T_;
         if (engine_.ps() == A::Ps::PLAY && live_.live() &&
-            std::fabs(engine_.fifo() - FIFO_STEADY) > FIFO_BAND) {   // E11
-            if (!fifoErrorOnce_) { fifoErrorOnce_ = true; push(LogEvent::FIFO_DRIFT, (int64_t)engine_.fifo()); }
-            engine_.start(target_, A::StartKind::FIFO);
+            (engine_.fifo() < fifoLo_ || engine_.fifo() > fifoHi_)) {   // E11
+            if (fifoRestartAllowed_) {
+                fifoRestartAllowed_ = false;
+                playedSinceFifo_ = 0;
+                push(LogEvent::FIFO_DRIFT, (int64_t)engine_.fifo(), (int64_t)fifoLo_, (int64_t)fifoHi_);
+                engine_.start(target_, A::StartKind::FIFO);
+            } else if (!fifoStillLogged_ && playedSinceFifo_ > FIFO_STILL_OUT_S) {
+                // the restart did not help: the band is wrong or soxr is; go on, a cut in every period is worse
+                fifoStillLogged_ = true;
+                push(LogEvent::FIFO_STILL_OUT, (int64_t)engine_.fifo(), (int64_t)fifoLo_, (int64_t)fifoHi_);
+            }
         }
         const int64_t ee = endEff();
         if (engine_.ps() == A::Ps::PLAY && live_.state() == Mtc::LIVE && ee < INF_SAMPLES &&
@@ -401,6 +427,12 @@ void PlayerCore::callback(float* out, unsigned frames, int64_t nowNs, long headM
     }
     engine_.process(out, frames, loop_.ratio(rNom_), ctx);
     drainEngineEvents();
+    // periods that came out short: the sound is late by that much until the next start, and neither pos()
+    // nor the lock loop can see it
+    if (!behindLogged_ && engine_.shortFrames() * 1000 >= (int64_t)outRate_) {
+        behindLogged_ = true;
+        push(LogEvent::SOUND_BEHIND, engine_.shortFrames(), (int64_t)outRate_);
+    }
 
     // the loop mode and its version: a change is a MODE event for the main loop's ack line
     const A::LoopMode m = engine_.loopMode();
@@ -477,9 +509,12 @@ std::string PlayerCore::describe(const LogEvent& e, const std::string& slug, boo
         snprintf(b, sizeof b, "resync \xce\x94=%lld ms at %lld ms", (long long)e.a, (long long)e.b);
         break;
     case LogEvent::HANDOVER_LATE:
-        *level = 3;
-        if (e.b) snprintf(b, sizeof b, "handover late by %lld ms", (long long)e.a);
-        else snprintf(b, sizeof b, "handover late at cursor %lld", (long long)e.a);
+        *level = (e.kind == 2 && !e.b) ? 4 : 3;
+        if (e.b) snprintf(b, sizeof b, "sound back after %lld ms", (long long)e.a);
+        else if (e.kind == 2) snprintf(b, sizeof b, "a longer loop period while it plays: silent until the file is read on");
+        else snprintf(b, sizeof b, "the reserve ran out at %lld ms: silent (%s)",
+                      (long long)(e.a * 1000 / (e.c > 0 ? e.c : 48000)),
+                      e.kind ? "waiting for the disk" : "the decoder is behind");
         break;
     case LogEvent::LOCKED: snprintf(b, sizeof b, "lock: locked (e_f %.2f ms)", e.x); break;
     case LogEvent::UNLOCKED: snprintf(b, sizeof b, "lock: unlocked (e_f %.2f ms)", e.x); break;
@@ -489,7 +524,20 @@ std::string PlayerCore::describe(const LogEvent& e, const std::string& slug, boo
         *level = 3;
         snprintf(b, sizeof b, "MTC quarter frames invalid for %lld ms (doubled rtpmidid subscription?)", (long long)e.a);
         break;
-    case LogEvent::FIFO_DRIFT: *level = 3; snprintf(b, sizeof b, "soxr input fifo drifting: %lld frames", (long long)e.a); break;
+    case LogEvent::FIFO_DRIFT:
+        *level = 3;
+        snprintf(b, sizeof b, "soxr input fifo drifting: %lld frames (healthy %lld to %lld), sound restarted",
+                 (long long)e.a, (long long)e.b, (long long)e.c);
+        break;
+    case LogEvent::FIFO_STILL_OUT:
+        *level = 3;
+        snprintf(b, sizeof b, "soxr input fifo still out of band: %lld frames (healthy %lld to %lld), playing on",
+                 (long long)e.a, (long long)e.b, (long long)e.c);
+        break;
+    case LogEvent::SOUND_BEHIND:
+        *level = 3;
+        snprintf(b, sizeof b, "sound at least %.1f ms behind: short periods", e.b > 0 ? (double)e.a * 1000.0 / (double)e.b : 0.0);
+        break;
     case LogEvent::LP_MISMATCH:
         // A period longer than the decoded audio pads silence to the loop
         // point every pass: by design for a same-file A/V pair whose video is
