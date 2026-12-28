@@ -128,6 +128,7 @@ class AudioFstream
         enum class Ps { HOLD, PLAY, SEEKING, PASTEND };
         enum class Feed { CACHE, DECODER, PAD, DRAIN, ENDED };
         enum class JobKind { NONE, SEEK, WRAP, RESET };
+        static constexpr int FEED_CALLS_MAX = 64;            // resampler calls to fill one period, at most
         enum class StartKind { REVEAL, OFFSET, RETURN, CORRECTION, FIFO, REENABLE };
         enum class LoopMode { PENDING, ONCE, WRAP, OFF };
         // What the audio thread knows this period (step 2 fills it)
@@ -208,7 +209,11 @@ class AudioFstream
         int64_t passIndex() const { return passIdx; }
         int64_t origin() const { return originAbs; }
         double pos() const;                 // origin + sum(r*N) + c
-        double fifo() const { return sumIdone - sumRN; }   // FIFO health, 241 steady
+        double fifo() const { return sumIdone - sumRN + fifoShift; }   // FIFO health, 241 steady
+        // Output frames that process() could not fill while playing, since the last start:
+        // the content is late by as much, and pos() does not know it
+        int64_t shortFrames() const { return shortSinceStart; }
+        int lastPeriodCalls() const { return lastCalls; }    // resampler calls of the last process()
         int64_t feedPassIndex() const { return feedPass; }   // the feed's pass (test-build feed trace, T7-9)
         double inputConsumed() const { return sumIdone; }    // input fed to soxr since the last start
         double posConstant() const { return posC; }
@@ -241,6 +246,8 @@ class AudioFstream
         void publishTarget(int64_t t) { liveTarget.store(t, std::memory_order_release); }
         // Frames soxr produced in the last process() (the rest was silence)
         size_t lastPeriodProduced() const { return lastProduced; }
+        void shiftFifo(double frames) { fifoShift = frames; }     // what fifo() reads, not the sound
+        void limitFeedCalls(int n) { feedCallsMax = n; }          // resampler calls per period
         // Test: every input block fed to soxr (below the resampler), with the
         // feed's pass and the pass-relative cursor of the block's first sample
         // AFTER consumption is reported as `cursorAfter`
@@ -458,6 +465,10 @@ class AudioFstream
         int64_t fadeOutLeft, fadeOutLen;
         double drainEndContent;     // E13: absolute content index one past the last fed sample (T7-1)
         size_t lastProduced;
+        int64_t shortSinceStart = 0;
+        int lastCalls = 0;
+        double fifoShift = 0.0;              // test hook, 0 in the player
+        int feedCallsMax = FEED_CALLS_MAX;   // test hook
         JobResult pendingPickup;
         void (*inputTap)(void*, const float*, size_t, int64_t, int64_t);
         void* inputTapUser;

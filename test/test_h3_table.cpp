@@ -36,10 +36,11 @@ const long FILE_S = 5;
 struct FakeMtc {
     bool moving = true, anchored = true, fresh = true;
     int64_t mtcNs = 3600LL * 1000000000LL;
+    double ppm = 0.0;           // the MTC clock against the audio clock
     TickSample t;
-    void step(int64_t now)
+    void step(int64_t now, int64_t periodNs = P_NS)
     {
-        if (moving) mtcNs += P_NS;
+        if (moving) mtcNs += periodNs + (int64_t)std::llround(periodNs * ppm * 1e-6);
         if (moving && fresh) {
             t.monoNs = now;
             t.headMs = (long)(mtcNs / 1000000);
@@ -66,20 +67,23 @@ struct Rig {
     std::unique_ptr<PlayerCore> c;
     FakeMtc m;
     int64_t now = 0;
+    unsigned fileRate, outRate;
+    int64_t periodNs;
     bool runWorker = true, blockWrap = false;
     std::vector<float> out = std::vector<float>(N);
     std::vector<LogEvent> log;
 
-    Rig(int passes = 1)
+    explicit Rig(int passes = 1, unsigned fileRate_ = RATE, unsigned outRate_ = RATE, double fileS = FILE_S)
+        : fileRate(fileRate_), outRate(outRate_), periodNs(1000000000LL * N / outRate_)
     {
         path = feedtest::tmpPath("h3table");
-        std::vector<float> x(FILE_S * RATE);
-        for (size_t i = 0; i < x.size(); i++) x[i] = 0.2f * (float)std::sin(2 * M_PI * 440.0 * i / RATE);
-        feedtest::writeWavF32(path, RATE, 1, x);
+        std::vector<float> x((size_t)(fileS * fileRate));
+        for (size_t i = 0; i < x.size(); i++) x[i] = 0.2f * (float)std::sin(2 * M_PI * 440.0 * i / fileRate);
+        feedtest::writeWavF32(path, fileRate, 1, x);
         f.reset(new A());
         f->open(path, std::ios::binary | std::ios::in);
-        f->prepareFeed(RATE, N, false);
-        c.reset(new PlayerCore(*f, RATE, N));
+        f->prepareFeed(outRate, N, false);
+        c.reset(new PlayerCore(*f, outRate, N));
         c->setEndWaitMs(__LONG_MAX__);
         DayResolver dr;
         dr.fn = &fakeToLocalDay;
@@ -99,15 +103,15 @@ struct Rig {
     void period(int n = 1)
     {
         for (int i = 0; i < n; i++) {
-            now += P_NS;
-            m.step(now);
+            now += periodNs;
+            m.step(now, periodNs);
             c->callback(out.data(), N, now, m.head(), m.t);
             if (runWorker && !(blockWrap && f->runningOrPendingJob() == A::JobKind::WRAP)) f->workerRunPending();
             LogEvent e;
             while (c->popLog(e)) log.push_back(e);
         }
     }
-    void ms(double msec) { period((int)std::ceil(msec * 1e6 / P_NS)); }
+    void ms(double msec) { period((int)std::ceil(msec * 1e6 / periodNs)); }
     // the offset such that the target is `cueMs` into the cue now (latency 0)
     void offsetTo(double cueMs) { latch(OscEvent::OFFSET_F, 0, std::floor(cueMs - (double)m.mtcNs / 1e6) - 0); }
     int count(LogEvent::Type t) const { int n = 0; for (auto& e : log) n += e.type == t; return n; }
@@ -377,4 +381,180 @@ TEST(H3Table, EveryPairBehavesAsTheCellSays) {
         e.fn();
         // the feed engine's own invariants hold after every pair (checked inside each rig's lifetime by the engine counter)
     }
+}
+
+// ---- 1amfwm7qc41: E11 (the FIFO check) with files over 88.2 kHz, and its limit on restarts
+
+namespace {
+
+// Periods that must sound: the output of every period while the cue plays
+struct Heard {
+    std::vector<float> all;
+    long shortPeriods = 0;
+    double fmin = 1e9, fmax = -1e9;
+    void play(Rig& r, int periods)
+    {
+        for (int k = 0; k < periods; k++) {
+            r.period();
+            if (r.f->lastPeriodProduced() != N) shortPeriods++;
+            all.insert(all.end(), r.out.begin(), r.out.end());
+            fmin = std::min(fmin, r.f->fifo());
+            fmax = std::max(fmax, r.f->fifo());
+        }
+    }
+    // the tone's frequency, from its rising zero crossings (interpolated)
+    double hz(unsigned rate) const
+    {
+        double first = -1, last = -1;
+        long n = 0;
+        for (size_t i = 1; i < all.size(); i++) {
+            if (all[i - 1] < 0 && all[i] >= 0) {
+                last = i - 1 + all[i - 1] / (all[i - 1] - all[i]);
+                if (first < 0) first = last; else n++;
+            }
+        }
+        return n ? n * (double)rate / (last - first) : 0;
+    }
+    double rms() const { double e = 0; for (float v : all) e += (double)v * v; return all.empty() ? 0 : std::sqrt(e / all.size()); }
+};
+
+}  // namespace
+
+// AC1. 20 s of a tone with the timecode clock 2000 ppm slow, then fast, every 2 s
+TEST(FifoCheck, HighRateFilesPlayWithoutARestart) {
+    struct { unsigned file, out; bool steps; } const cases[] = {
+        {96000, 48000, true}, {176400, 48000, false}, {192000, 48000, true}, {88200, 44100, true}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::to_string(c.file) + " on " + std::to_string(c.out));
+        Rig r(1, c.file, c.out, 23);
+        r.toPlay();
+        r.period(10);
+        Heard h;
+        for (int leg = 0; leg < 10; leg++) {
+            r.m.ppm = leg % 2 ? 2000 : -2000;
+            h.play(r, (int)(2 * c.out / N));
+        }
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 0);
+        EXPECT_EQ(r.c->starts(), 1);
+        EXPECT_EQ(h.shortPeriods, 0);
+        EXPECT_NEAR(h.hz(c.out), 440.0, 1.0);
+        EXPECT_NEAR(h.rms(), 0.2 / std::sqrt(2.0), 0.001);
+        if (c.steps) EXPECT_GT(h.fmax - h.fmin, 300.0) << "the queue never changed level: this run proves little";
+    }
+}
+
+// AC1. A start whose sample 0 falls on the last frame of a period
+TEST(FifoCheck, APaddedStartWithOneFrameLeft) {
+    for (unsigned rate : {48000u, 96000u, 176400u, 192000u}) {
+        SCOPED_TRACE(rate);
+        Rig r(1, rate, RATE, 4);
+        r.offsetTo(-30);
+        r.latch(OscEvent::MTCFOLLOW, 1);
+        r.period();
+        ASSERT_EQ(r.f->ps(), A::Ps::HOLD);
+        // the next head on a whole ms, and the latency that puts sample 0 N - 1 frames into its period
+        const int64_t head = (r.m.mtcNs + r.periodNs) / 1000000 * 1000000;
+        r.m.mtcNs = head - r.periodNs;
+        r.c->setLatencyNs(-(head + r.c->offsetNs()) - (int64_t)std::llround((N - 1) * 1e9 / RATE));
+        r.period();
+        ASSERT_TRUE(r.playing());
+        EXPECT_EQ(r.f->lastPeriodProduced(), 1u);
+        EXPECT_EQ(r.f->shortFrames(), 0);
+        Heard h;
+        h.play(r, 100);
+        EXPECT_EQ(h.shortPeriods, 0);
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 0);
+        EXPECT_EQ(r.c->starts(), 1);
+    }
+}
+
+// AC2. A queue that grows without end, by 1 % of the input of each period
+TEST(FifoCheck, AQueueThatGrowsIsSeenWithinOneSecond) {
+    for (unsigned rate : {48000u, 96000u, 192000u}) {
+        SCOPED_TRACE(rate);
+        Rig r(1, rate, RATE, 8);
+        r.toPlay();
+        r.period(10);
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 0) << "before the queue grows";
+        double grown = 0;
+        int k = 0;
+        for (; k < 200 && !r.count(LogEvent::FIFO_DRIFT); k++) {
+            r.f->shiftFifo(grown += 0.01 * N * rate / RATE);
+            r.period();
+        }
+        EXPECT_LE(k * r.periodNs / 1e9, 1.0);
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 1);
+    }
+}
+
+// AC3. A queue that stays out of the band, or goes in and out: one restart for each start of the
+// cue, one line that it did not help, and the sound goes on. Inside the head cache a restart is
+// immediate; past it, the restart goes through the worker and comes back as an OFFSET start.
+TEST(FifoCheck, OneRestartForEachStartOfTheCue) {
+    for (bool pastTheCache : {false, true}) {
+        for (double shift : {2000.0, -400.0}) {
+            for (bool inAndOut : {false, true}) {
+                SCOPED_TRACE(std::string(pastTheCache ? "past the head cache" : "inside the head cache") +
+                             ", shift " + std::to_string((int)shift) + (inAndOut ? ", in and out" : ", held"));
+                Rig r(pastTheCache ? 1 : -1, RATE, RATE, pastTheCache ? 80 : 0.7);
+                ASSERT_TRUE(r.toPlay(pastTheCache ? 2000 : 100) || r.toPlay(2000));
+                r.period(20);
+                ASSERT_TRUE(r.playing());
+                const long starts = r.c->starts();
+                const auto fault = [&](int seconds) {
+                    for (int s = 0; s < seconds; s++) {
+                        r.f->shiftFifo(!inAndOut || s % 6 < 3 ? shift : 0);
+                        r.ms(1000);
+                    }
+                };
+                fault(inAndOut ? 60 : 5);
+                EXPECT_EQ(r.c->starts(), starts + 1);
+                EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 1);
+                EXPECT_EQ(r.count(LogEvent::FIFO_STILL_OUT), 1);
+                EXPECT_TRUE(r.playing());
+                EXPECT_EQ(r.f->lastPeriodProduced(), N);
+                // a new start of the cue: healthy, then out again
+                r.f->shiftFifo(0);
+                r.offsetTo(pastTheCache ? 3000 : 200);
+                r.period(20);
+                ASSERT_TRUE(r.playing());
+                EXPECT_EQ(r.c->starts(), starts + 2);
+                fault(5);
+                EXPECT_EQ(r.c->starts(), starts + 3);
+                EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 2);
+                EXPECT_EQ(r.count(LogEvent::FIFO_STILL_OUT), 2);
+            }
+        }
+    }
+}
+
+// AC11. Periods that come out short put the sound behind, and pos() cannot see it: said once for
+// each start, from 1 ms on
+TEST(FifoCheck, ShortPeriodsAreToldFromOneMillisecondOn) {
+    Rig r(1, RATE, RATE, 10);
+    ASSERT_TRUE(r.toPlay());
+    r.period(10);
+    const auto lose = [&](int64_t atLeast) {
+        for (int k = 0; k < 400 && r.f->shortFrames() < atLeast; k++) {
+            r.f->limitFeedCalls(1);
+            r.period();
+            r.f->limitFeedCalls(A::FEED_CALLS_MAX);
+            r.period();
+        }
+    };
+    lose(1);
+    ASSERT_GE(r.f->shortFrames(), 1);
+    ASSERT_LT(r.f->shortFrames(), 48);
+    r.period(20);
+    EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 0);
+    lose(60);
+    ASSERT_GE(r.f->shortFrames(), 60);
+    r.period(20);
+    EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 1);
+    r.offsetTo(200);                                     // a new start: on time again
+    r.period(20);
+    EXPECT_EQ(r.f->shortFrames(), 0);
+    lose(60);
+    r.period(20);
+    EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 2);
 }

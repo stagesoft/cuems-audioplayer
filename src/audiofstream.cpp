@@ -2134,6 +2134,7 @@ void AudioFstream::beginOutput(int64_t t, int64_t tPass, Feed src, StartKind kin
     owed = FEED_LEAD;
     consumed = 0.0;
     sumRN = sumIdone = 0.0;
+    shortSinceStart = 0;
     fadeLen = clean ? 0 : (int64_t)std::llround(0.002 * outRateFeed);
     fadeLeft = fadeLen;
     soxrPristineFlag = false;
@@ -2429,6 +2430,7 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
     const unsigned ch = fileChannels;
     size_t done = 0;
     lastProduced = 0;
+    lastCalls = 0;
     if (!feedReady) {
         memset(out, 0, frames * ch * sizeof(float));
         return frames;
@@ -2504,7 +2506,8 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
         lastRatio = ratio;
         owed += ratio * (double)(frames - pad);
         sumRN += ratio * (double)(frames - pad);
-        for (int guard = 0; done < frames && guard < 64 && psState == Ps::PLAY && outPlay; guard++) {
+        for (int guard = 0; done < frames && guard < feedCallsMax && psState == Ps::PLAY && outPlay; guard++) {
+            lastCalls = guard + 1;
             const float* in = nullptr;
             size_t avail = 0;
             if (!feedInput(in, avail, ctx)) {
@@ -2532,6 +2535,7 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
             sumIdone += (double)idone;
             done += odone;
         }
+        if (done < frames && psState == Ps::PLAY && outPlay) shortSinceStart += (int64_t)(frames - done);
     }
     // the drain after a true end (E13): the output still plays soxr's tail. soxr's NULL flush
     // is not used: in VR mode it stops short of the content (at r ~ 1 the last ~8 samples never
