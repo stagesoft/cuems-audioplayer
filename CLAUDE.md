@@ -123,8 +123,8 @@ cut the sound of **every** cue in the mix. Plan: `cuems-RELATIONS/Plans/2026-12-
 - **A SEEK hands back as soon as its piece is open**, never waits for sound in it: with the ring full only the callback makes
   room. The callback asks for 0.1 s after the target (`START_MIN_S`) before it starts, so a file read slower than it is
   heard stays silent instead of stuttering.
-- **Waking.** The worker sleeps with the ring or the list full; `fillWanted()` wakes it at 0.25 s of room or a quarter of the
-  list (a loop of 1.01 s fills the list long before the ring).
+- **Waking.** The worker sleeps with the ring full, or with 3.25 s in hand counting the head of every pass behind the first
+  (`framesAhead()`: a loop of 1.01 s has 5 passes in hand and an almost empty ring); `fillWanted()` wakes it when 0.25 s is gone.
 - **Journal**: ERROR `the reserve ran out at <ms>: silent (waiting for the disk | the decoder is behind)`, then `sound back
   after <n> ms`, in its place, not later; WARNING `the disk took <n> ms, <x> of 3.0 s left` when less than half is left.
 - **Same sound as before**: bit by bit at constant speed. While the lock loop corrects the speed the output differs by -99 dBFS

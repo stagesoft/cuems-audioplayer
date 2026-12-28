@@ -271,13 +271,12 @@ TEST(Reserve, EveryBlockIsTheRightPartOfTheFile)
     if (gateDir().empty()) GTEST_SKIP() << "STEP0_GATE_DIR not set";
     std::mt19937 rng(20261228);
     std::uniform_real_distribution<double> u(0, 1);
-    long allLates = 0;
+    long allLates = 0, allLosses = 0;
     for (const Fixture& f : manifest()) {
         unsigned ch = 0;
         const std::vector<float> ref = linearDecode(fixturePath(f.name), &ch);
         const int64_t L = (int64_t)(ref.size() / ch);
-        if (f.rate != 48000) continue;                           // Checked counts in 48 kHz periods
-        long lates = 0, starts = 0, inState[4] = {}, slowPeriods = 0;
+        long lates = 0, starts = 0, inState[4] = {}, slowPeriods = 0, losses = 0;
         for (int trial = 0; trial < 6; trial++) {
             SCOPED_TRACE(f.name + " trial " + std::to_string(trial));
             Checked g;
@@ -287,13 +286,22 @@ TEST(Reserve, EveryBlockIsTheRightPartOfTheFile)
             g.shift = f.name.find(".mkv") != std::string::npos || f.name.find(".weba") != std::string::npos ? 49 : 0;
             const int passes = trial % 3 == 0 ? 1 : -1;
             g.P = trial % 3 == 2 ? L - 5000 : 0;
-            g.s.setLoop(passes, g.P, g.P ? 48000 : 0);
+            g.s.setLoop(passes, g.P, g.P ? f.rate : 0);
             // the period is asked for by its number from the first EOF on: play one pass's end first
             bool following = true;
-            int slow = 0;
+            int slow = 0, lost = 0;
             const int64_t span = passes == 1 ? L : 4 * L;
             for (int k = 0; k < 6000; k++) {
                 const double x = u(rng);
+                // the timecode is lost, most often while a SEEK is on its way: nothing starts until it is back
+                if (lost > 0) {
+                    if (--lost == 0) g.ctx.mtcLive = true;
+                } else if (u(rng) < (g.s.ps() == A::Ps::SEEKING ? 0.02 : 0.0005)) {
+                    lost = 1 + (int)(u(rng) * S1);
+                    g.ctx.mtcLive = false;
+                    losses += g.s.ps() == A::Ps::SEEKING;
+                    if (g.s.ps() == A::Ps::PLAY) g.s.stopOutput();   // as PlayerCore: silence
+                }
                 if (x < 0.002) {
                     g.ctx.target = (int64_t)(u(rng) * span);
                     if (g.s.ps() == A::Ps::PASTEND) g.s.reenable(g.ctx.target); else g.s.offsetChanged(g.ctx.target);
@@ -323,7 +331,7 @@ TEST(Reserve, EveryBlockIsTheRightPartOfTheFile)
                     g.ctx.target = 0;
                     g.s.ps() == A::Ps::PASTEND ? (void)g.s.reenable(0) : g.s.offsetChanged(0);
                 }
-                if (g.s.ps() == A::Ps::HOLD && following && !g.s.seekFailedLatched()) g.s.start(g.ctx.target, A::StartKind::OFFSET);
+                if (g.s.ps() == A::Ps::HOLD && following && g.ctx.mtcLive && !g.s.seekFailedLatched()) g.s.start(g.ctx.target, A::StartKind::OFFSET);
                 g.step();
                 inState[(int)g.s.ps()]++;
                 if (slow > 0) slowPeriods++;
@@ -331,7 +339,8 @@ TEST(Reserve, EveryBlockIsTheRightPartOfTheFile)
             g.expectClean(f.name);
             lates += g.count(A::EvType::HANDOVER_LATE);
             starts += g.count(A::EvType::CACHE_START) + g.count(A::EvType::SEEK_PICKUP);
-            // the disk is back: it sounds
+            // the disk and the timecode are back: it sounds
+            g.ctx.mtcLive = true;
             g.s.setFillBudget(-1);
             g.runWorker = true;
             g.s.stopOutput();
@@ -348,8 +357,10 @@ TEST(Reserve, EveryBlockIsTheRightPartOfTheFile)
         EXPECT_GT(lates, 0) << f.name;                           // the stalls did reach the end of the reserve
         allLates += lates;
         EXPECT_GT(starts, 50) << f.name;
+        allLosses += losses;
     }
     EXPECT_GT(allLates, 100);
+    EXPECT_GT(allLosses, 100);
 }
 
 // A start again in the milliseconds in which the end still rings out (the engine's
@@ -470,6 +481,47 @@ TEST(Reserve, ASlowFileStaysSilentInsteadOfStuttering)
     }
 }
 
+// A read error, and a file cut short while it plays: what was read is heard, in its
+// place, and the cue ends there. Nothing else sounds, and it does not hang.
+TEST(Reserve, TheFileFailsWhileItPlays)
+{
+    for (int what = 0; what < 2; what++) {
+        for (int passes : {1, -1}) {
+            SCOPED_TRACE(std::string(what ? "cut short" : "read error") + ", passes " + std::to_string(passes));
+            NoiseFile f(20);
+            Checked g;
+            ASSERT_TRUE(g.openChecked(f.path, f.ref));
+            g.shift = 1 << 30;                                   // its length is not the one it began with
+            g.s.setLoop(passes, 0, 0);
+            g.s.start(0, A::StartKind::REVEAL);
+            for (int i = 0; i < 2 * S1; i++) g.step();
+            const long heard = g.blocks;
+            if (what) ASSERT_EQ(truncate(f.path.c_str(), 44 + 4 * 8 * 48000), 0);   // 8 s are left
+            else g.s.failNextRead();
+            for (int i = 0; i < 9 * S1 && g.s.ps() != A::Ps::PASTEND; i++) g.step();
+            EXPECT_GT(g.blocks, heard + 2 * S1);                 // the 3 s in hand were heard
+            EXPECT_EQ(g.wrong, 0) << g.firstBad;
+            EXPECT_EQ(g.badStarts, 0) << g.firstBad;
+            EXPECT_EQ(g.s.invariantViolations(), 0);
+            if (what == 0 || passes == 1) EXPECT_EQ(g.s.ps(), A::Ps::PASTEND);
+        }
+    }
+}
+
+// Short files: the passes in hand are enough, the list of pieces is not filled for its own sake
+TEST(Reserve, AShortFileIsNotReadDozensOfTimes)
+{
+    struct { double secs; unsigned most; } const cases[] = {{1.01, 5}, {1.5, 4}, {3.0, 3}, {10.0, 1}};
+    for (const auto& c : cases) {
+        NoiseFile f(c.secs);
+        Checked g;
+        ASSERT_TRUE(g.openChecked(f.path, f.ref));
+        for (int i = 0; i < 20; i++) g.step();
+        EXPECT_LE(g.s.reservePieces(), c.most) << c.secs;
+        EXPECT_GE(g.s.reserveFrames() + (size_t)(g.s.reservePieces() - 1) * 48000, (size_t)3 * 48000) << c.secs;
+    }
+}
+
 // ---- the real thread, held inside a read ----
 
 // At the head's end, in the middle, and at its own wrap: nothing is heard, and the
@@ -584,8 +636,8 @@ TEST(ReserveThread, RandomEventsAndHolds)
     const int64_t L = (int64_t)f.ref.size();
     std::mt19937 rng(8);
     std::uniform_real_distribution<double> u(0, 1);
-    long lates = 0;
-    for (int trial = 0; trial < 4; trial++) {
+    long lates = 0, failed = 0, latched = 0;
+    for (int trial = 0; trial < 6; trial++) {
         SCOPED_TRACE(trial);
         Threaded g;
         ASSERT_TRUE(g.start(f));
@@ -597,16 +649,25 @@ TEST(ReserveThread, RandomEventsAndHolds)
             else if (x < 0.010) { g.P = u(rng) < 0.5 ? 0 : (int64_t)(L * (0.4 + 0.8 * u(rng))); g.s.setLoop(-1, g.P, g.P ? 48000 : 0);
                                   g.s.offsetChanged(g.ctx.target); }
             else if (x < 0.018) { held = !held; if (held) g.gate.close((int)(u(rng) * 20)); else g.gate.open(); }
-            if (g.s.ps() == A::Ps::HOLD && following) g.s.start(g.ctx.target, A::StartKind::OFFSET);
+            // half of the trials: jobs that fail (a SEEK tries again after 1 s, then waits for a new order)
+            if (trial % 2 && u(rng) < 0.004) g.s.failNextJob(u(rng) < 0.5 ? A::JobKind::SEEK : A::JobKind::RESET);
+            if (g.s.seekFailedLatched() && u(rng) < 0.05) { g.s.clearSeekFailed(); latched++; }
+            if (g.s.ps() == A::Ps::HOLD && following && !g.s.seekFailedLatched()) g.s.start(g.ctx.target, A::StartKind::OFFSET);
             g.run(1, 100);
         }
         lates += g.count(A::EvType::HANDOVER_LATE);
+        failed += g.count(A::EvType::SEEK_FAILED) + g.count(A::EvType::RESET_FAILED);
         g.gate.open();
-        if (g.s.ps() == A::Ps::HOLD) g.s.start(g.ctx.target, A::StartKind::OFFSET);
+        g.s.failNextJob(A::JobKind::NONE);
+        g.s.clearSeekFailed();
+        g.s.stopOutput();
+        g.s.start(g.ctx.target, A::StartKind::OFFSET);
         EXPECT_TRUE(g.plays());
         g.run(2 * S1);
         EXPECT_LT(g.worstMs, 100.0);
         g.expectClean();
     }
     EXPECT_GT(lates, 0);
+    EXPECT_GT(failed, 5);
+    EXPECT_GT(latched, 0);
 }

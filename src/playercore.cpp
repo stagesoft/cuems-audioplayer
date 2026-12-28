@@ -509,8 +509,9 @@ std::string PlayerCore::describe(const LogEvent& e, const std::string& slug, boo
         snprintf(b, sizeof b, "resync \xce\x94=%lld ms at %lld ms", (long long)e.a, (long long)e.b);
         break;
     case LogEvent::HANDOVER_LATE:
-        *level = 3;
+        *level = (e.kind == 2 && !e.b) ? 4 : 3;
         if (e.b) snprintf(b, sizeof b, "sound back after %lld ms", (long long)e.a);
+        else if (e.kind == 2) snprintf(b, sizeof b, "a longer loop period while it plays: silent until the file is read on");
         else snprintf(b, sizeof b, "the reserve ran out at %lld ms: silent (%s)",
                       (long long)(e.a * 1000 / (e.c > 0 ? e.c : 48000)),
                       e.kind ? "waiting for the disk" : "the decoder is behind");

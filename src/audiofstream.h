@@ -272,6 +272,8 @@ class AudioFstream
         size_t reserveCapacity() const { return reserve.capacity(); }
         void setWorkerStepHook(std::function<void(JobKind, int)> h) { stepHook = h; }
         void failNextJob(JobKind k) { failNext.store((int)k); }
+        void failNextRead() { failRead.store(true); }                  // a read error while the reserve is filled
+        unsigned reservePieces() const { return DecodedReserve::PIECES - reserve.freePieces(); }
         // Publish the live target for the worker's chase (process/serviceWorker do it too)
         void publishTarget(int64_t t) { liveTarget.store(t, std::memory_order_release); }
         // Frames soxr produced in the last process() (the rest was silence)
@@ -477,8 +479,9 @@ class AudioFstream
         // between the two
         std::atomic<int64_t> fillPeriod{0};      // cut every piece here; 0: at the end of the file
         std::atomic<bool> fillMayWrap{true};
-        enum { FILL_NOTHING, FILL_FRAMES, FILL_PIECES };
+        enum { FILL_NOTHING, FILL_FRAMES, FILL_PASSES };
         std::atomic<int> fillNeed{FILL_NOTHING}; // what the sleeping worker waits for
+        std::atomic<bool> failRead{false};      // test hook
         std::atomic<bool> workerIdle{false};
         std::atomic<unsigned> nudges{0};
         std::atomic<bool> inRead{false};         // inside a read or a seek of the file
@@ -496,6 +499,7 @@ class AudioFstream
         bool fillStep();
         void runFill();
         bool fillWanted() const;
+        size_t framesAhead() const;
         void openPiece(int64_t first);
         void closePiece(DecodedReserve::End why);
         void warnSlowRead();
@@ -503,7 +507,7 @@ class AudioFstream
         void nudgeWorker();
         void advanceRing();                      // audio thread: LEAVING -> NEXT -> HEAD
         void chaseTarget(size_t frames, const LiveCtx& ctx);
-        void handoverLate(const LiveCtx& ctx);
+        void handoverLate(const LiveCtx& ctx, bool newPeriod = false);
 
         void post(JobKind k, int64_t tPass = 0);
         void workerLoop();

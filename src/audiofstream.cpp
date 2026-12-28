@@ -1693,13 +1693,21 @@ void AudioFstream::nudgeWorker()
     wakeWorker();
 }
 
+// The sound in hand after the piece that plays: what is in the ring, and the head of
+// every piece behind the first one, which is in memory already.
+size_t AudioFstream::framesAhead() const
+{
+    const unsigned used = DecodedReserve::PIECES - reserve.freePieces();
+    return reserveFrames() + (used > 1 ? (size_t)(used - 1) * (size_t)cacheH : 0);
+}
+
 // What wakes a worker that sleeps with the reserve full: 0.25 s taken from the
-// ring, or a quarter of the list (loops just longer than the head: many short pieces)
+// ring, or a pass left (short loops: the ring never fills, the passes in hand are enough)
 bool AudioFstream::fillWanted() const
 {
     const int need = fillNeed.load();
     return (need == FILL_FRAMES && reserve.freeFrames() >= wakeFrames) ||
-           (need == FILL_PIECES && reserve.freePieces() >= DecodedReserve::PIECES / 4);
+           (need == FILL_PASSES && framesAhead() + wakeFrames <= reserve.capacity());
 }
 
 void AudioFstream::openPiece(int64_t first)
@@ -1744,20 +1752,22 @@ bool AudioFstream::fillStep()
         // the next pass: also for a cue that plays once, a /loop may still come
         const bool headOnly = (workerLDec >= 0 && workerLDec <= cacheH) || (p > 0 && p <= cacheH);
         if (headOnly || !fillMayWrap.load(std::memory_order_acquire) || wrapHeld.load()) return false;
-        if (reserve.freePieces() == 0) {
+        if (framesAhead() >= reserve.capacity() || reserve.freePieces() == 0) {
             fillSawFull = true;
-            fillNeed.store(FILL_PIECES);
+            fillNeed.store(FILL_PASSES);
             return false;
         }
         // the first packet again, its pts asserted, the Opus pre-skip (firstPacketSeek);
         // then decoded up to the end of the head
+        const double t0 = nowMs();
         if (stepHook) stepHook(JobKind::WRAP, 1);
         int fk = (int)JobKind::WRAP;
         const bool inject = failNext.load() == fk && failNext.compare_exchange_strong(fk, 0);
         if (inject || !firstPacketSeek(false) || !discardTo(cacheH, nullptr)) {
             fillActive = false;
             if (!inject && !errorState && interrupted()) return true;   // the job starts from nothing
-            CuemsLogger::getLogger()->logError("wrap failed");
+            // not an ERROR here: a cue that plays once does not need it; one that does says so (WRAP_FAILED)
+            CuemsLogger::getLogger()->logWarning("wrap failed: no further pass can be played");
             openPiece(cacheH);
             closePiece(DecodedReserve::End::NO_NEXT);
             fillActive = false;
@@ -1765,11 +1775,13 @@ bool AudioFstream::fillStep()
         }
         warnSlowRead();
         openPiece(cacheH);
+        CuemsLogger::getLogger()->logDebug("job wrap done in " + std::to_string((int)(nowMs() - t0)) + " ms");
         return true;
     }
     if (conversionBufferPos >= conversionBufferUsed) {
         const int64_t endIdx = convKnown ? convStartSample + (int64_t)(conversionBufferUsed / fileChannels) : cacheH;
-        if (!refillConversionBuffer()) {
+        if (failRead.exchange(false)) errorState = true;
+        if (errorState || !refillConversionBuffer()) {
             if (errorState) {
                 closePiece(DecodedReserve::End::READ_ERROR);
                 fillActive = false;
@@ -2527,9 +2539,9 @@ void AudioFstream::advanceRing()
 
 // E18: nothing more to play: the next piece is not there at the end of the head,
 // or the reserve ran out. Silence, and a SEEK to the live target.
-void AudioFstream::handoverLate(const LiveCtx& ctx)
+void AudioFstream::handoverLate(const LiveCtx& ctx, bool newPeriod)
 {
-    ev(EvType::HANDOVER_LATE, cursor(), 0, inRead.load(std::memory_order_relaxed) ? 1 : 0);
+    ev(EvType::HANDOVER_LATE, cursor(), 0, newPeriod ? 2 : inRead.load(std::memory_order_relaxed) ? 1 : 0);
     outPlay = false;
     psState = Ps::SEEKING;
     gen.fetch_add(1);
@@ -2609,8 +2621,10 @@ bool AudioFstream::feedInput(const float*& ptr, size_t& avail, const LiveCtx& ct
         if (f.pos >= f.upTo) {
             switch (f.end) {
             case DecodedReserve::End::OPEN:         // the reserve ran out
-            case DecodedReserve::End::CUT:          // the period is longer now than when this was cut
                 handoverLate(ctx);
+                return false;
+            case DecodedReserve::End::CUT:          // the period is longer now than when this was cut
+                handoverLate(ctx, true);
                 return false;
             case DecodedReserve::End::READ_ERROR:
             case DecodedReserve::End::NO_NEXT:
