@@ -119,6 +119,22 @@ JACK periods below 512 frames are unsupported for the same reason (same task).
 
 ## Field notes / gotchas
 
+- **The FIFO check (E11) and files over 88.2 kHz (1amfwm7qc41).** E11 (`playercore.cpp`) guards against a resampler queue
+  that grows without end. Until 0.0.3-16 it compared the queue with 241 +- 256, right only while file rate / JACK rate is
+  under 2: at 96, 176.4 and 192 kHz it restarted the sound in nearly every period, a buzz at the right time and length.
+  libsoxr adds a halving stage each time 1.01 x the ratio passes 2, 4, 8, and the healthy queue is
+  `241 + 360 (2^n - 1)`: 241, 601, 1321. At 96 and 192 kHz the ratio is exactly 2 or 4 and the lock loop's `u` moves it
+  across, so **the queue steps between two healthy levels**; never compare it with one value. The band is set in the
+  `PlayerCore` constructor; `SoxrFeeding.FifoLevelsByFileRate` fails if another libsoxr has other levels.
+  - E11 restarts the sound **once for each start that `PlayerCore` itself decides** (`allowFifoRestart()`: a GO, a new
+    offset, the MTC return, a re-enable, E10's correction; not a `/mtcfollow 1` repeated while it plays). Do not take that from the engine's start events: past the head cache E11's own restart comes back from the worker as `OFFSET`.
+  - Journal, all ERROR: `soxr input fifo drifting: <n> frames (healthy <lo> to <hi>), sound restarted`; `soxr input fifo
+    still out of band: ...`, the first time that the queue is out again after one second of sound since that restart (it may
+    be much later), once, no more restarts; `sound at least <x> ms behind: short periods`, once per start, when periods came
+    out 1 ms short in all (it can grow afterwards; the content is late until the next start, and neither `pos()` nor the
+    lock loop can see it).
+  - `process()` makes up to 1024 resampler calls to fill a period (265 seen). With 64, a start with 1 to 4 frames left in
+    its period, a stage added in a period's last frames and packets of 32 frames (24 channels or more) came out short.
 - **Compressed audio aborted at arm until 0.0.3-13 (2026-10-22).** cuems-mediadecoder's
   `createSwrContextExplicit()` copied into an uninitialised `AVChannelLayout`; `av_channel_layout_copy()`
   uninits its destination, so stack garbage reading as a CUSTOM layout was `free()`d. Every release since at

@@ -1342,7 +1342,7 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
     soxr_error_t err = nullptr;
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
     soxr_quality_spec_t q = soxr_quality_spec(SOXR_HQ, SOXR_VR);
-    vrs = soxr_create(fileSampleRate * 1.01, outRate, ch, &err, &io, &q, nullptr);
+    vrs = soxr_create(fileSampleRate * SOXR_RATIO_HEADROOM, outRate, ch, &err, &io, &q, nullptr);
     if (!err && vrs) {
         err = soxr_set_io_ratio(vrs, rNom, 0);
     }
@@ -1377,13 +1377,25 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
 
 // c of pos = origin + sum(r N) + c: an impulse train through a scratch soxr
 // with the same spec, demand-fed at the nominal ratio (section 4.3a).
+// Denormals are flushed as in process(): the decay after each impulse runs
+// through them, and at 48 kHz the slow path took 91 of 94 ms of every arm
+// (1amfwm7qc41). The constant is the same to the last digit. The caller's
+// mode comes back: this runs on the main thread.
 void AudioFstream::calibratePosConstant()
 {
+#if defined(__SSE2__)
+    struct KeepMode {
+        const unsigned was = _mm_getcsr();
+        ~KeepMode() { _mm_setcsr(was); }
+    } keepMode;
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
     posC = 0.0;
     soxr_error_t err = nullptr;
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
     soxr_quality_spec_t q = soxr_quality_spec(SOXR_HQ, SOXR_VR);
-    soxr_t s = soxr_create(fileSampleRate * 1.01, outRateFeed, 1, &err, &io, &q, nullptr);
+    soxr_t s = soxr_create(fileSampleRate * SOXR_RATIO_HEADROOM, outRateFeed, 1, &err, &io, &q, nullptr);
     if (err || !s) {
         if (s) soxr_delete(s);
         return;
@@ -2134,6 +2146,7 @@ void AudioFstream::beginOutput(int64_t t, int64_t tPass, Feed src, StartKind kin
     owed = FEED_LEAD;
     consumed = 0.0;
     sumRN = sumIdone = 0.0;
+    shortSinceStart = 0;
     fadeLen = clean ? 0 : (int64_t)std::llround(0.002 * outRateFeed);
     fadeLeft = fadeLen;
     soxrPristineFlag = false;
@@ -2429,6 +2442,7 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
     const unsigned ch = fileChannels;
     size_t done = 0;
     lastProduced = 0;
+    lastCalls = 0;
     if (!feedReady) {
         memset(out, 0, frames * ch * sizeof(float));
         return frames;
@@ -2504,7 +2518,10 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
         lastRatio = ratio;
         owed += ratio * (double)(frames - pad);
         sumRN += ratio * (double)(frames - pad);
-        for (int guard = 0; done < frames && guard < 64 && psState == Ps::PLAY && outPlay; guard++) {
+        const size_t fill = frames - std::min(cutNext, frames - done);   // frames, but for the test hook
+        cutNext = 0;
+        for (int guard = 0; done < fill && guard < feedCallsMax && psState == Ps::PLAY && outPlay; guard++) {
+            lastCalls = guard + 1;
             const float* in = nullptr;
             size_t avail = 0;
             if (!feedInput(in, avail, ctx)) {
@@ -2512,11 +2529,11 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
             }
             size_t w = (owed - consumed >= 1.0) ? (size_t)(owed - consumed) : 0;
             if (guard > 0) {
-                w = std::max(w, (size_t)std::ceil((frames - done) * ratio) + 1);
+                w = std::max(w, (size_t)std::ceil((fill - done) * ratio) + 1);
             }
             const size_t n = std::min(std::min(avail, w), MAX_CHUNK);
             size_t idone = 0, odone = 0;
-            const soxr_error_t e = soxr_process(vrs, in, n, &idone, out + done * ch, frames - done, &odone);
+            const soxr_error_t e = soxr_process(vrs, in, n, &idone, out + done * ch, fill - done, &odone);
             if (e) {
                 ev(EvType::INVARIANT, 100);
                 errorState = true;
@@ -2532,6 +2549,7 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
             sumIdone += (double)idone;
             done += odone;
         }
+        if (done < frames && psState == Ps::PLAY && outPlay) shortSinceStart += (int64_t)(frames - done);
     }
     // the drain after a true end (E13): the output still plays soxr's tail. soxr's NULL flush
     // is not used: in VR mode it stops short of the content (at r ~ 1 the last ~8 samples never
