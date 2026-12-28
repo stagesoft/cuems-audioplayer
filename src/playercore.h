@@ -134,7 +134,9 @@ private:
     int64_t computeTarget(int64_t nowNs) const;
     int64_t endEff() const;
     bool resolvePendingOffset();
-    void setKind(AudioFstream::StartKind k) { lastKind_ = k; kindSeq_++; }
+    // A start decided from outside (GO, offset, MTC return, re-enable): E11 may restart once more
+    void setKind(AudioFstream::StartKind k) { lastKind_ = k; kindSeq_++; allowFifoRestart(); }
+    void allowFifoRestart() { fifoRestartAllowed_ = true; fifoStillLogged_ = false; }
 
     AudioFstream& engine_;
     unsigned outRate_, period_;
@@ -153,7 +155,14 @@ private:
     uint32_t kindSeq_ = 0;                              // bumped by every setKind()
     int settle_ = 0;
     int e10_ = 0;
-    bool fifoErrorOnce_ = false, safetyOnce_ = false, playStopWarned_ = false, stopOnLostWarned_ = false;
+    // E11 (1amfwm7qc41): the healthy band of the resampler's queue, and one restart for each start that
+    // PlayerCore itself decides. The engine's start events do not say who asked: past the head cache
+    // E11's own restart comes back from the worker as an OFFSET start.
+    double fifoLo_ = 0, fifoHi_ = 0;
+    bool fifoRestartAllowed_ = true, fifoStillLogged_ = false;
+    double playedSinceFifo_ = 0;                        // seconds of sound since E11's restart
+    bool behindLogged_ = false;                         // short periods told, once per start
+    bool safetyOnce_ = false, playStopWarned_ = false, stopOnLostWarned_ = false;
     bool invalidLogged_ = false;
     AudioFstream::LoopMode lastMode_ = AudioFstream::LoopMode::PENDING;
     std::atomic<uint64_t> modeWord_{0};

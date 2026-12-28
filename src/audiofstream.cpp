@@ -1342,7 +1342,7 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
     soxr_error_t err = nullptr;
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
     soxr_quality_spec_t q = soxr_quality_spec(SOXR_HQ, SOXR_VR);
-    vrs = soxr_create(fileSampleRate * 1.01, outRate, ch, &err, &io, &q, nullptr);
+    vrs = soxr_create(fileSampleRate * SOXR_RATIO_HEADROOM, outRate, ch, &err, &io, &q, nullptr);
     if (!err && vrs) {
         err = soxr_set_io_ratio(vrs, rNom, 0);
     }
@@ -1395,7 +1395,7 @@ void AudioFstream::calibratePosConstant()
     soxr_error_t err = nullptr;
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
     soxr_quality_spec_t q = soxr_quality_spec(SOXR_HQ, SOXR_VR);
-    soxr_t s = soxr_create(fileSampleRate * 1.01, outRateFeed, 1, &err, &io, &q, nullptr);
+    soxr_t s = soxr_create(fileSampleRate * SOXR_RATIO_HEADROOM, outRateFeed, 1, &err, &io, &q, nullptr);
     if (err || !s) {
         if (s) soxr_delete(s);
         return;
@@ -2518,7 +2518,9 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
         lastRatio = ratio;
         owed += ratio * (double)(frames - pad);
         sumRN += ratio * (double)(frames - pad);
-        for (int guard = 0; done < frames && guard < feedCallsMax && psState == Ps::PLAY && outPlay; guard++) {
+        const size_t fill = frames - std::min(cutNext, frames - done);   // frames, but for the test hook
+        cutNext = 0;
+        for (int guard = 0; done < fill && guard < feedCallsMax && psState == Ps::PLAY && outPlay; guard++) {
             lastCalls = guard + 1;
             const float* in = nullptr;
             size_t avail = 0;
@@ -2527,11 +2529,11 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
             }
             size_t w = (owed - consumed >= 1.0) ? (size_t)(owed - consumed) : 0;
             if (guard > 0) {
-                w = std::max(w, (size_t)std::ceil((frames - done) * ratio) + 1);
+                w = std::max(w, (size_t)std::ceil((fill - done) * ratio) + 1);
             }
             const size_t n = std::min(std::min(avail, w), MAX_CHUNK);
             size_t idone = 0, odone = 0;
-            const soxr_error_t e = soxr_process(vrs, in, n, &idone, out + done * ch, frames - done, &odone);
+            const soxr_error_t e = soxr_process(vrs, in, n, &idone, out + done * ch, fill - done, &odone);
             if (e) {
                 ev(EvType::INVARIANT, 100);
                 errorState = true;

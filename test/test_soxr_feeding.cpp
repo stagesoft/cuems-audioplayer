@@ -335,9 +335,11 @@ TEST(SoxrFeeding, AStartWithFewFramesLeftFillsThem) {
             Rig g;
             ASSERT_TRUE(g.open(path));
             g.s.setLoop(1, 0, 0);
-            ASSERT_TRUE(g.s.startPadded(-(int64_t)std::llround((g.N - left) * g.r), A::StartKind::REVEAL, g.r, g.N));
+            const int64_t t = -(int64_t)std::llround((g.N - left) * g.r);
+            ASSERT_TRUE(g.s.startPadded(t, A::StartKind::REVEAL, g.r, g.N));
+            const size_t want = g.N - (size_t)std::llround(-t / g.r);   // t is whole input frames: at 44.1 kHz one more or less
             g.period();
-            EXPECT_EQ(g.s.lastPeriodProduced(), (size_t)left);
+            EXPECT_EQ(g.s.lastPeriodProduced(), want);
             EXPECT_EQ(g.s.shortFrames(), 0);
             for (int k = 0; k < 20; k++) {
                 g.period();
@@ -395,22 +397,27 @@ TEST(SoxrFeeding, CostOfThePeriodsWithManyCalls) {
         unlink(path.c_str());
     }
     const std::string path = toneWav(192000, 2.5, 32);
-    Rig g;
-    ASSERT_TRUE(g.open(path));
-    g.s.setLoop(1, 0, 0);
-    g.s.start(0, A::StartKind::REVEAL);
-    double worst = 0;
-    int most = 0;
-    for (int k = 0; k < 220; k++) {
-        const double ratio = g.r * (1.0 + 200e-6 * std::sin(2.0 * M_PI * k / 100.0));
-        g.s.serviceWorker(g.ctx);
-        int calls = 0;
-        worst = std::max(worst, cost(g, ratio, calls));
-        most = std::max(most, calls);
-        g.s.workerRunPending();
-        g.ctx.target += (int64_t)std::llround(g.N * ratio);
+    for (int limit : {64, A::FEED_CALLS_MAX}) {
+        Rig g;
+        ASSERT_TRUE(g.open(path));
+        g.s.limitFeedCalls(limit);
+        g.s.setLoop(1, 0, 0);
+        g.s.start(0, A::StartKind::REVEAL);
+        double worst = 0, sum = 0;
+        int most = 0;
+        for (int k = 0; k < 220; k++) {
+            const double ratio = g.r * (1.0 + 200e-6 * std::sin(2.0 * M_PI * k / 100.0));
+            g.s.serviceWorker(g.ctx);
+            int calls = 0;
+            const double us = cost(g, ratio, calls);
+            worst = std::max(worst, us);
+            sum += us;
+            most = std::max(most, calls);
+            g.s.workerRunPending();
+            g.ctx.target += (int64_t)std::llround(g.N * ratio);
+        }
+        std::printf("[ COST     ] 192000 Hz 32 channels, limit %d: %d calls, %.0f us at most, %.0f on average\n", limit, most, worst, sum / 220);
     }
-    std::printf("[ COST     ] 192000 Hz 32 channels: %d calls, %.0f us at most\n", most, worst);
     unlink(path.c_str());
 }
 

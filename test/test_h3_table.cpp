@@ -534,27 +534,21 @@ TEST(FifoCheck, ShortPeriodsAreToldFromOneMillisecondOn) {
     Rig r(1, RATE, RATE, 10);
     ASSERT_TRUE(r.toPlay());
     r.period(10);
-    const auto lose = [&](int64_t atLeast) {
-        for (int k = 0; k < 400 && r.f->shortFrames() < atLeast; k++) {
-            r.f->limitFeedCalls(1);
-            r.period();
-            r.f->limitFeedCalls(A::FEED_CALLS_MAX);
-            r.period();
-        }
-    };
+    const auto lose = [&](size_t frames) { r.f->cutNextPeriod(frames); r.period(4); };
     lose(1);
-    ASSERT_GE(r.f->shortFrames(), 1);
-    ASSERT_LT(r.f->shortFrames(), 48);
-    r.period(20);
+    EXPECT_EQ(r.f->shortFrames(), 1);
+    for (int k = 0; k < 46; k++) lose(1);
+    EXPECT_EQ(r.f->shortFrames(), 47);
     EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 0);
+    lose(13);
+    EXPECT_EQ(r.f->shortFrames(), 60);
     lose(60);
-    ASSERT_GE(r.f->shortFrames(), 60);
-    r.period(20);
     EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 1);
     r.offsetTo(200);                                     // a new start: on time again
     r.period(20);
     EXPECT_EQ(r.f->shortFrames(), 0);
-    lose(60);
-    r.period(20);
+    EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 1);
+    lose(48);
     EXPECT_EQ(r.count(LogEvent::SOUND_BEHIND), 2);
+    EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 0);         // too small for the FIFO check
 }

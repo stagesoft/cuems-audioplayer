@@ -132,6 +132,9 @@ class AudioFstream
         // 1 frame left, a halving stage added in a period's last frames, or packets of 32 frames need up to 265
         // (1amfwm7qc41; it was 64). A period that fills sooner makes no more calls than before.
         static constexpr int FEED_CALLS_MAX = 1024;
+        // The resampler is made for this much over the nominal ratio (the lock loop's u is +-3000 ppm at most).
+        // It also fixes how many halving stages it has: PlayerCore's FIFO band counts on it.
+        static constexpr double SOXR_RATIO_HEADROOM = 1.01;
         enum class StartKind { REVEAL, OFFSET, RETURN, CORRECTION, FIFO, REENABLE };
         enum class LoopMode { PENDING, ONCE, WRAP, OFF };
         // What the audio thread knows this period (step 2 fills it)
@@ -212,7 +215,7 @@ class AudioFstream
         int64_t passIndex() const { return passIdx; }
         int64_t origin() const { return originAbs; }
         double pos() const;                 // origin + sum(r*N) + c
-        double fifo() const { return sumIdone - sumRN + fifoShift; }   // FIFO health, 241 steady
+        double fifo() const { return sumIdone - sumRN + fifoShift; }   // FIFO health: 241, 601 or 1321 by halving stage, +-10
         // Output frames that process() could not fill while playing, since the last start:
         // the content is late by as much, and pos() does not know it
         int64_t shortFrames() const { return shortSinceStart; }
@@ -251,6 +254,7 @@ class AudioFstream
         size_t lastPeriodProduced() const { return lastProduced; }
         void shiftFifo(double frames) { fifoShift = frames; }     // what fifo() reads, not the sound
         void limitFeedCalls(int n) { feedCallsMax = n; }          // resampler calls per period
+        void cutNextPeriod(size_t frames) { cutNext = frames; }   // it comes out this much short
         // Test: every input block fed to soxr (below the resampler), with the
         // feed's pass and the pass-relative cursor of the block's first sample
         // AFTER consumption is reported as `cursorAfter`
@@ -472,6 +476,7 @@ class AudioFstream
         int lastCalls = 0;
         double fifoShift = 0.0;              // test hook, 0 in the player
         int feedCallsMax = FEED_CALLS_MAX;   // test hook
+        size_t cutNext = 0;                  // test hook
         JobResult pendingPickup;
         void (*inputTap)(void*, const float*, size_t, int64_t, int64_t);
         void* inputTapUser;
