@@ -1377,8 +1377,20 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
 
 // c of pos = origin + sum(r N) + c: an impulse train through a scratch soxr
 // with the same spec, demand-fed at the nominal ratio (section 4.3a).
+// Denormals are flushed as in process(): the decay after each impulse runs
+// through them, and at 48 kHz the slow path took 91 of 94 ms of every arm
+// (1amfwm7qc41). The constant is the same to the last digit. The caller's
+// mode comes back: this runs on the main thread.
 void AudioFstream::calibratePosConstant()
 {
+#if defined(__SSE2__)
+    struct KeepMode {
+        const unsigned was = _mm_getcsr();
+        ~KeepMode() { _mm_setcsr(was); }
+    } keepMode;
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
     posC = 0.0;
     soxr_error_t err = nullptr;
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
