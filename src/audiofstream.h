@@ -128,7 +128,10 @@ class AudioFstream
         enum class Ps { HOLD, PLAY, SEEKING, PASTEND };
         enum class Feed { CACHE, DECODER, PAD, DRAIN, ENDED };
         enum class JobKind { NONE, SEEK, WRAP, RESET };
-        static constexpr int FEED_CALLS_MAX = 64;            // resampler calls to fill one period, at most
+        // Resampler calls to fill one period, at most. A call that asks for little gives little: a start with
+        // 1 frame left, a halving stage added in a period's last frames, or packets of 32 frames need up to 265
+        // (1amfwm7qc41; it was 64). A period that fills sooner makes no more calls than before.
+        static constexpr int FEED_CALLS_MAX = 1024;
         enum class StartKind { REVEAL, OFFSET, RETURN, CORRECTION, FIFO, REENABLE };
         enum class LoopMode { PENDING, ONCE, WRAP, OFF };
         // What the audio thread knows this period (step 2 fills it)
