@@ -126,12 +126,13 @@ JACK periods below 512 frames are unsupported for the same reason (same task).
   `241 + 360 (2^n - 1)`: 241, 601, 1321. At 96 and 192 kHz the ratio is exactly 2 or 4 and the lock loop's `u` moves it
   across, so **the queue steps between two healthy levels**; never compare it with one value. The band is set in the
   `PlayerCore` constructor; `SoxrFeeding.FifoLevelsByFileRate` fails if another libsoxr has other levels.
-  - E11 restarts the sound **once for each start that `PlayerCore` itself decides** (`setKind()`, E10's correction). Do not
-    take that from the engine's start events: past the head cache E11's own restart comes back from the worker as `OFFSET`.
+  - E11 restarts the sound **once for each start that `PlayerCore` itself decides** (`allowFifoRestart()`: a GO, a new
+    offset, the MTC return, a re-enable, E10's correction; not a `/mtcfollow 1` repeated while it plays). Do not take that from the engine's start events: past the head cache E11's own restart comes back from the worker as `OFFSET`.
   - Journal, all ERROR: `soxr input fifo drifting: <n> frames (healthy <lo> to <hi>), sound restarted`; `soxr input fifo
-    still out of band: ...`, one second of sound later if it did not help, once, no more restarts; `sound <x> ms behind:
-    short periods`, once per start, when periods came out 1 ms short in all (the content is late until the next start, and
-    neither `pos()` nor the lock loop can see it).
+    still out of band: ...`, the first time that the queue is out again after one second of sound since that restart (it may
+    be much later), once, no more restarts; `sound at least <x> ms behind: short periods`, once per start, when periods came
+    out 1 ms short in all (it can grow afterwards; the content is late until the next start, and neither `pos()` nor the
+    lock loop can see it).
   - `process()` makes up to 1024 resampler calls to fill a period (265 seen). With 64, a start with 1 to 4 frames left in
     its period, a stage added in a period's last frames and packets of 32 frames (24 channels or more) came out short.
 - **Compressed audio aborted at arm until 0.0.3-13 (2026-10-22).** cuems-mediadecoder's

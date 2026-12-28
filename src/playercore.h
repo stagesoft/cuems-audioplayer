@@ -134,8 +134,8 @@ private:
     int64_t computeTarget(int64_t nowNs) const;
     int64_t endEff() const;
     bool resolvePendingOffset();
-    // A start decided from outside (GO, offset, MTC return, re-enable): E11 may restart once more
-    void setKind(AudioFstream::StartKind k) { lastKind_ = k; kindSeq_++; allowFifoRestart(); }
+    void setKind(AudioFstream::StartKind k) { lastKind_ = k; kindSeq_++; }
+    // A start decided here (GO, new offset, MTC return, re-enable, E10): E11 may restart once more
     void allowFifoRestart() { fifoRestartAllowed_ = true; fifoStillLogged_ = false; }
 
     AudioFstream& engine_;

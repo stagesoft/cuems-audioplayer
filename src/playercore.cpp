@@ -116,6 +116,8 @@ void PlayerCore::applyOsc(const OscEvent& e, const A::LiveCtx& ctx)
             engine_.clearSeekFailed();
             followingMtc_ = true;                         // in every column (T4)
             setKind(A::StartKind::REVEAL);
+            // a follow repeated while it plays or seeks starts nothing
+            if ((ps != A::Ps::PLAY && ps != A::Ps::SEEKING) || engine_.cancelFading()) allowFifoRestart();
             if (ps == A::Ps::PASTEND) {
                 if (engine_.reenable(ctx.target)) setKind(A::StartKind::REENABLE);
             }
@@ -184,7 +186,7 @@ void PlayerCore::applyOsc(const OscEvent& e, const A::LiveCtx& ctx)
         lastLoopArgs_[0] = passes; lastLoopArgs_[1] = num; lastLoopArgs_[2] = den;
         engine_.setLoop(passes, num, den);
         if (ps == A::Ps::PASTEND && live_.live()) {
-            if (engine_.reenable(ctx.target)) setKind(A::StartKind::REENABLE);
+            if (engine_.reenable(ctx.target)) { setKind(A::StartKind::REENABLE); allowFifoRestart(); }
         }
         break;
     }
@@ -233,6 +235,7 @@ bool PlayerCore::resolvePendingOffset()
     // pending set the start's kind after the latch: keep it, do not relabel it
     // OFFSET (review finding 1)
     engine_.clearSeekFailed();
+    allowFifoRestart();
     if (kindSeq_ == pendKindSeq_) setKind(A::StartKind::OFFSET);
     if (!live_.live()) return true;                       // HOLD by E7/E8: the condition starts it later
     target_ = computeTarget(lastNowNs_);
@@ -317,6 +320,7 @@ void PlayerCore::callback(float* out, unsigned frames, int64_t nowNs, long headM
     }
     if (ed.returned) {
         setKind(A::StartKind::RETURN);
+        allowFifoRestart();
         invalidLogged_ = false;
         push(LogEvent::MTC_RETURN);
     }
@@ -527,7 +531,7 @@ std::string PlayerCore::describe(const LogEvent& e, const std::string& slug, boo
         break;
     case LogEvent::SOUND_BEHIND:
         *level = 3;
-        snprintf(b, sizeof b, "sound %.1f ms behind: short periods", e.b > 0 ? (double)e.a * 1000.0 / (double)e.b : 0.0);
+        snprintf(b, sizeof b, "sound at least %.1f ms behind: short periods", e.b > 0 ? (double)e.a * 1000.0 / (double)e.b : 0.0);
         break;
     case LogEvent::LP_MISMATCH:
         // A period longer than the decoded audio pads silence to the loop

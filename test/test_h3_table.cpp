@@ -507,7 +507,11 @@ TEST(FifoCheck, OneRestartForEachStartOfTheCue) {
                         r.ms(1000);
                     }
                 };
+                r.clearLog();
                 fault(inAndOut ? 60 : 5);
+                // the restart's own way: from the cache, or through the worker
+                EXPECT_EQ(r.count(LogEvent::SEEK_PICKUP), pastTheCache ? 1 : 0);
+                EXPECT_EQ(r.count(LogEvent::CACHE_START), pastTheCache ? 0 : 1);
                 EXPECT_EQ(r.c->starts(), starts + 1);
                 EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 1);
                 EXPECT_EQ(r.count(LogEvent::FIFO_STILL_OUT), 1);
@@ -525,6 +529,58 @@ TEST(FifoCheck, OneRestartForEachStartOfTheCue) {
                 EXPECT_EQ(r.count(LogEvent::FIFO_STILL_OUT), 2);
             }
         }
+    }
+}
+
+// AC3. What gives the right to restart back, and what does not
+TEST(FifoCheck, WhatCountsAsANewStart) {
+    const auto used = [](Rig& r) {                       // a cue that has used its restart, the fault still there
+        r.toPlay();
+        r.period(20);
+        r.f->shiftFifo(2000);
+        r.ms(1500);
+        return r.playing() && r.count(LogEvent::FIFO_DRIFT) == 1 && r.count(LogEvent::FIFO_STILL_OUT) == 1;
+    };
+    {
+        SCOPED_TRACE("the timecode jumps: E10's correction");
+        Rig r(1, RATE, RATE, 20);
+        ASSERT_TRUE(used(r));
+        r.m.mtcNs += 200 * 1000000LL;
+        r.ms(1500);
+        EXPECT_EQ(r.count(LogEvent::RESYNC), 1);
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 2);
+    }
+    {
+        SCOPED_TRACE("the timecode stops and comes back");
+        Rig r(1, RATE, RATE, 20);
+        ASSERT_TRUE(used(r));
+        r.freeze(1000);
+        ASSERT_FALSE(r.playing());
+        r.m.moving = true;
+        r.ms(1500);
+        ASSERT_TRUE(r.playing());
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 2);
+    }
+    {
+        SCOPED_TRACE("stopped and started again");
+        Rig r(1, RATE, RATE, 20);
+        ASSERT_TRUE(used(r));
+        r.latch(OscEvent::MTCFOLLOW, 0);
+        r.period(5);
+        r.latch(OscEvent::MTCFOLLOW, 1);
+        r.ms(1500);
+        ASSERT_TRUE(r.playing());
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 2);
+    }
+    {
+        SCOPED_TRACE("a follow repeated while it plays: nothing starts");
+        Rig r(1, RATE, RATE, 20);
+        ASSERT_TRUE(used(r));
+        const long starts = r.c->starts();
+        for (int k = 0; k < 5; k++) { r.latch(OscEvent::MTCFOLLOW, 1); r.ms(300); }
+        EXPECT_EQ(r.c->starts(), starts);
+        EXPECT_EQ(r.count(LogEvent::FIFO_DRIFT), 1);
+        EXPECT_EQ(r.count(LogEvent::FIFO_STILL_OUT), 1);
     }
 }
 

@@ -350,7 +350,8 @@ TEST(SoxrFeeding, AStartWithFewFramesLeftFillsThem) {
     }
 }
 
-// AC9. Many channels: the WAV demuxer gives packets of 4096 bytes, 32 frames with 32 channels.
+// AC9. Many channels: the WAV demuxer (libavformat 59.27, bookworm) gives packets of 4096 bytes, 32
+// frames with 32 channels.
 TEST(SoxrFeeding, SmallPacketsFillEveryPeriod) {
     const std::string path = toneWav(192000, 2.5, 32);
     Rig g;
@@ -421,8 +422,8 @@ TEST(SoxrFeeding, CostOfThePeriodsWithManyCalls) {
     unlink(path.c_str());
 }
 
-// AC9. The position constant, against the values of ade0d2a (measured there with denormals on), and
-// the processor's mode as it was before the call.
+// AC9. The position constant, against the values of ade0d2a (measured there with denormals on, libsoxr
+// 0.1.3), and the processor's mode as it was before the call. That the arm is faster is not tested here.
 TEST(SoxrFeeding, PosConstantIsTheSameAndTheModeComesBack) {
     struct { unsigned rate; double c; } const cases[] = {
         {8000, 0.083329618113566539},
