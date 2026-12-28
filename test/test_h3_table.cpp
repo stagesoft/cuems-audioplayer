@@ -105,8 +105,9 @@ struct Rig {
         for (int i = 0; i < n; i++) {
             now += periodNs;
             m.step(now, periodNs);
+            f->holdWrap(blockWrap);
             c->callback(out.data(), N, now, m.head(), m.t);
-            if (runWorker && !(blockWrap && f->runningOrPendingJob() == A::JobKind::WRAP)) f->workerRunPending();
+            if (runWorker) f->workerRunPending();
             LogEvent e;
             while (c->popLog(e)) log.push_back(e);
         }
@@ -300,7 +301,7 @@ std::vector<Entry> table()
     // E17 a job superseded
     add("E17", P::HOLD, [] { Rig r; ASSERT_TRUE(r.toSeeking()); r.latch(OscEvent::MTCFOLLOW, 0); r.period(); r.f->workerRunPending(); r.period(2);
         EXPECT_EQ(r.f->ps(), A::Ps::HOLD); EXPECT_EQ(r.count(LogEvent::SEEK_PICKUP), 0); });
-    add("E17", P::PLAY, [] { Rig r(-1); r.blockWrap = true; ASSERT_TRUE(r.toPlay()); r.ms(FILE_S * 1000 + 100); ASSERT_EQ(r.f->runningOrPendingJob(), A::JobKind::WRAP);
+    add("E17", P::PLAY, [] { Rig r(-1); r.blockWrap = true; ASSERT_TRUE(r.toPlay()); r.ms(FILE_S * 1000 + 100); ASSERT_TRUE(r.f->workerAtWrap());
         r.blockWrap = false; r.offsetTo(FILE_S * 1000 + 3000); r.period(5); EXPECT_EQ(r.f->ps(), A::Ps::PLAY); EXPECT_EQ(r.count(LogEvent::HANDOVER_LATE), 0); });
     add("E17", P::SEEKING, [] { Rig r; ASSERT_TRUE(r.toSeeking()); r.offsetTo(2500); r.period(); r.runWorker = true; r.period(4); EXPECT_EQ(r.f->ps(), A::Ps::PLAY); });
     add("E17", P::PASTEND, [] { Rig r; ASSERT_TRUE(r.toPlay()); r.ms(FILE_S * 1000 + 100); r.runWorker = false; r.ms(200); r.loop(2); r.offsetTo(500); r.period(); r.runWorker = true; r.period(5);

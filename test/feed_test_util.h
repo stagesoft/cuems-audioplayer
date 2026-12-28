@@ -111,7 +111,7 @@ struct Rig {
     double r = 1.0;
     std::vector<float> out;
     bool runWorker = true;       // run the posted job right after each period
-    bool blockWrap = false;      // ...except a WRAP (late-handover tests)
+    bool blockWrap = false;      // the worker never goes back to the start of the file (late-handover tests)
     long periods = 0, shortPeriods = 0;
     std::vector<A::FeedEvent> events;
 
@@ -138,10 +138,11 @@ struct Rig {
     void period(double ratio = 0.0)
     {
         const double rr = ratio > 0 ? ratio : r;
+        s.holdWrap(blockWrap);
         s.serviceWorker(ctx);
         s.process(out.data(), N, rr, ctx);
         if (s.ps() == A::Ps::PLAY && s.lastPeriodProduced() != N) shortPeriods++;
-        if (runWorker && !(blockWrap && s.runningOrPendingJob() == A::JobKind::WRAP)) s.workerRunPending();
+        if (runWorker) s.workerRunPending();
         ctx.target += (int64_t)std::llround(N * rr);
         periods++;
         drain();

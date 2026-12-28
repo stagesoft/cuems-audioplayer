@@ -59,6 +59,7 @@ extern "C" {
 }
 
 #include "cuemslogger.h"
+#include "decodedreserve.h"
 #include "cuems_errors.h"
 
 using namespace std;
@@ -116,7 +117,12 @@ class AudioFstream
         // head cache, the VR soxr, the worker) before startStream; from
         // then on the legacy read()/seekg() are refused.
         //
-        // Threads: everything except the worker's own jobs runs on ONE
+        // The file, the decoder and the conversion buffer are the worker's from
+        // prepareFeed() on: it keeps the reserve (decodedreserve.h) full, and the
+        // audio thread only takes finished sound from it, so a disk that stops
+        // answering is not heard while the reserve lasts (1amfwm7qc8k).
+        //
+        // Threads: everything except the worker's own work runs on ONE
         // thread, the audio thread (the step-2 callback), which latches
         // the OSC events and calls, per period and in h.3's order:
         //   serviceWorker(ctx)   E15-E17, the pickup, the SEEK retry
@@ -127,7 +133,16 @@ class AudioFstream
         ////////////////////////////////////////////////////////////
         enum class Ps { HOLD, PLAY, SEEKING, PASTEND };
         enum class Feed { CACHE, DECODER, PAD, DRAIN, ENDED };
+        // WRAP is no job any more (the worker wraps by itself): its name for the
+        // step hook and for failNextJob()
         enum class JobKind { NONE, SEEK, WRAP, RESET };
+        // Sound kept in memory after the head, and what is asked for on top so that
+        // all of it is there when the worker is woken
+        static constexpr double RESERVE_S = 3.0;
+        static constexpr double RESERVE_WAKE_S = 0.25;
+        static constexpr size_t RESERVE_MAX_BYTES = 32u << 20;
+        // No start after a SEEK with less than this written after the target
+        static constexpr double START_MIN_S = 0.1;
         // Resampler calls to fill one period, at most. A call that asks for little gives little: a start with
         // 1 frame left, a halving stage added in a period's last frames, or packets of 32 frames need up to 265
         // (1amfwm7qc41; it was 64). A period that fills sooner makes no more calls than before.
@@ -210,7 +225,7 @@ class AudioFstream
         Feed feed() const { return feedSrc; }
         bool outPlaying() const { return outPlay; }
         bool soxrPristine() const { return soxrPristineFlag; }
-        bool decAtH() const { return decAtHFlag; }
+        bool decAtH() const { return ringState == Rs::HEAD; }   // the reserve's next frame is the first after the head
         bool seekFailedLatched() const { return seekFailed; }
         int64_t passIndex() const { return passIdx; }
         int64_t origin() const { return originAbs; }
@@ -230,6 +245,7 @@ class AudioFstream
         int64_t decodedLength() const { return lDec; }   // -1 until the first EOF
         int64_t endSamples() const;         // end (h.1)
         int64_t wrapsLeft() const;
+        bool looping() const;
         unsigned outputRate() const { return outRateFeed; }
         int jobsOutstanding() const { return outstanding; }
         JobKind runningOrPendingJob() const;
@@ -245,7 +261,15 @@ class AudioFstream
         bool demuxDiscardsNonAudio() const { return discardSet; }
 
         // Test hooks (the fake worker clock)
-        void workerRunPending();                      // threaded=false only
+        void workerRunPending();                      // threaded=false only: a job, then the filling
+        // The worker's filling: -1 as much as fits (the player), 0 none, n > 0 that
+        // many steps each time (threaded=false only). Jobs are not held.
+        void setFillBudget(int n) { fillBudget.store(n); nudgeWorker(); }
+        void holdWrap(bool on) { if (wrapHeld.exchange(on) != on) nudgeWorker(); }   // the worker does not go back to the start
+        bool workerAtWrap() const { return atWrap.load(); }             // a piece is closed, the next one not open yet
+        void setReadHook(std::function<void()> h) { readHook = h; }     // before every read or seek of the file
+        size_t reserveFrames() const { return reserve.capacity() - reserve.freeFrames(); }
+        size_t reserveCapacity() const { return reserve.capacity(); }
         void setWorkerStepHook(std::function<void(JobKind, int)> h) { stepHook = h; }
         void failNextJob(JobKind k) { failNext.store((int)k); }
         // Publish the live target for the worker's chase (process/serviceWorker do it too)
@@ -292,7 +316,7 @@ class AudioFstream
         int64_t lastFrameTs;         // timestamp of the last decoded frame (its pts)
         int64_t firstDeliveredSample;
         bool firstDeliveredKnown;
-        bool errorState;
+        std::atomic<bool> errorState;
         streamsize lastBytesRead;
         
         // Audio properties
@@ -335,7 +359,7 @@ class AudioFstream
         bool convKnown;
         bool fromFirstPacket;        // the next first delivery follows a first-packet seek
         int64_t nextSampleIndex() const;
-        bool discardTo(int64_t s, bool checkGen, uint64_t g);   // false on EOF/error/abandon
+        bool discardTo(int64_t s, const uint64_t* g);   // false on EOF, an error, or when it is not wanted any more
 
         // Matroska index choice by density (M4) and the demux discard (I5)
         int seekStreamIndex;
@@ -353,7 +377,8 @@ class AudioFstream
         double posC;
         std::vector<float> cache;    // [0, H) x channels, immutable after prepareFeed
         int64_t cacheH;
-        int64_t lDec;                // decoded length, -1 until the first EOF
+        int64_t lDec;                // decoded length, -1 until the first EOF is heard
+        int64_t codecFrame;          // samples per codec frame, 0 if it varies
         int64_t headerLen;
         int loopPasses;
         int64_t loopNum, loopDen;
@@ -366,8 +391,14 @@ class AudioFstream
         bool outPlay;
         int64_t cur;                 // cursor for CACHE / PAD (DECODER: nextSampleIndex())
         int64_t feedPass;            // pass of the feed (for the alignment invariant)
-        bool soxrPristineFlag, decAtHFlag;
-        bool decoderAtHTruth;        // the decoder's real position (RESET step 2 reads it)
+        bool soxrPristineFlag;
+        // What this thread knows about the reserve. HEAD: the next frame is the first
+        // after the head. READING: in the middle of a piece. LEAVING: throwing away what
+        // is left of it. NEXT: waiting for the next one. OUT: from the moment a job is
+        // posted, the worker may be emptying it: neither read nor moved.
+        enum class Rs { HEAD, READING, LEAVING, NEXT, OUT };
+        Rs ringState;
+        uint64_t postSeq;            // the last job posted: only its result counts
         bool seekFailed;
         int seekTries;
         int64_t retryFramesLeft;     // SEEK retry after 1 s of output
@@ -381,7 +412,7 @@ class AudioFstream
         StartKind waitingKind;
         bool waitingStart;
         bool pickupPending;
-        bool chasing;                // the bounded discard after a pickup
+        bool chasing;                // after a pickup: looking for the live target in the reserve
         int64_t chaseLanding;
         int64_t lateAtFrames;        // output frames counter when E18 fired (-1 none)
         int64_t framesOut;           // output frames produced since prepareFeed
@@ -400,12 +431,14 @@ class AudioFstream
             int64_t endAbs = INT64_MAX;
             int64_t pS = 0;
             uint64_t gen = 0;
+            uint64_t seq = 0;
         };
         enum class JobStatus { DONE, FAILED, ABANDONED };
         struct JobResult {
             JobKind kind = JobKind::NONE;
             JobStatus status = JobStatus::DONE;
             uint64_t gen = 0;
+            uint64_t seq = 0;
             int64_t landing = 0;     // SEEK: first sample available (pass-relative)
             bool hitEof = false;
             bool pastEnd = false;
@@ -431,6 +464,46 @@ class AudioFstream
         std::thread workerThread;
         sem_t workerSem;
         bool semInit;
+
+        // ---- the reserve (1amfwm7qc8k) ----
+        DecodedReserve reserve;
+        size_t wakeFrames;                       // free frames that wake the worker
+        // the worker's own
+        bool fillActive;                         // a piece is open or was closed in order: go on from there
+        bool fillClosed;                         // the last piece is closed: back to the start of the file
+        bool fillSawFull;                        // it has been full since the last job
+        int64_t workerLDec;                      // the decoded length as the worker knows it (seconds before it is heard)
+        double slowestReadMs, slowWarnedMs;
+        // between the two
+        std::atomic<int64_t> fillPeriod{0};      // cut every piece here; 0: at the end of the file
+        std::atomic<bool> fillMayWrap{true};
+        enum { FILL_NOTHING, FILL_FRAMES, FILL_PIECES };
+        std::atomic<int> fillNeed{FILL_NOTHING}; // what the sleeping worker waits for
+        std::atomic<bool> workerIdle{false};
+        std::atomic<unsigned> nudges{0};
+        std::atomic<bool> inRead{false};         // inside a read or a seek of the file
+        std::atomic<bool> atWrap{false};
+        std::atomic<int> fillBudget{-1};         // test hooks
+        std::atomic<bool> wrapHeld{false};
+        std::function<void()> readHook;
+        struct ReadMark {                        // around every read and seek of the file
+            AudioFstream& a;
+            double t0;
+            explicit ReadMark(AudioFstream& s);
+            ~ReadMark();
+        };
+        bool interrupted() const;
+        bool fillStep();
+        void runFill();
+        bool fillWanted() const;
+        void openPiece(int64_t first);
+        void closePiece(DecodedReserve::End why);
+        void warnSlowRead();
+        void wakeWorker();
+        void nudgeWorker();
+        void advanceRing();                      // audio thread: LEAVING -> NEXT -> HEAD
+        void chaseTarget(size_t frames, const LiveCtx& ctx);
+        void handoverLate(const LiveCtx& ctx);
 
         void post(JobKind k, int64_t tPass = 0);
         void workerLoop();
@@ -467,7 +540,6 @@ class AudioFstream
         int64_t boundaryLimit() const;
         void calibratePosConstant();
         void checkInvariants();
-        bool looping() const;
         bool wrapFailed;
         int64_t fadeOutLeft, fadeOutLen;
         double drainEndContent;     // E13: absolute content index one past the last fed sample (T7-1)

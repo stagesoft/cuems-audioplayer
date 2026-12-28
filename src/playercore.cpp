@@ -283,7 +283,9 @@ void PlayerCore::drainEngineEvents()
                 }
                 break;
             }
-            case A::EvType::HANDOVER_LATE: push(LogEvent::HANDOVER_LATE, f.a, f.b); break;
+            case A::EvType::HANDOVER_LATE:
+                push(LogEvent::HANDOVER_LATE, f.a, f.b, (int64_t)engine_.getSampleRate(), 0, 0, 0, f.kind);
+                break;
             case A::EvType::END: push(LogEvent::END, f.a); break;
             case A::EvType::SEEK_FAILED: push(LogEvent::SEEK_FAILED, f.a); break;
             case A::EvType::WRAP_FAILED: push(LogEvent::WRAP_FAILED); break;
@@ -508,8 +510,10 @@ std::string PlayerCore::describe(const LogEvent& e, const std::string& slug, boo
         break;
     case LogEvent::HANDOVER_LATE:
         *level = 3;
-        if (e.b) snprintf(b, sizeof b, "handover late by %lld ms", (long long)e.a);
-        else snprintf(b, sizeof b, "handover late at cursor %lld", (long long)e.a);
+        if (e.b) snprintf(b, sizeof b, "sound back after %lld ms", (long long)e.a);
+        else snprintf(b, sizeof b, "the reserve ran out at %lld ms: silent (%s)",
+                      (long long)(e.a * 1000 / (e.c > 0 ? e.c : 48000)),
+                      e.kind ? "waiting for the disk" : "the decoder is behind");
         break;
     case LogEvent::LOCKED: snprintf(b, sizeof b, "lock: locked (e_f %.2f ms)", e.x); break;
     case LogEvent::UNLOCKED: snprintf(b, sizeof b, "lock: unlocked (e_f %.2f ms)", e.x); break;
