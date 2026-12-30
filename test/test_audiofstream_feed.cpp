@@ -340,7 +340,7 @@ TEST_F(FeedEngine, MatroskaSeekIndexByDensity) {
     EXPECT_FALSE(h.s.seekStreamIsVideo());   // no video stream at all
 }
 
-// E18 / L5: a WRAP still running when the cursor reaches H becomes a SEEK of
+// E18 / L5: a worker that is not back when the cursor reaches H becomes a SEEK of
 // the live target; origin is set by the pickup.
 TEST_F(FeedEngine, LateHandoverBecomesASeek) {
     unsigned ch = 0;
@@ -365,15 +365,16 @@ TEST_F(FeedEngine, LateHandoverBecomesASeek) {
     EXPECT_EQ(g.s.invariantViolations(), 0);
 }
 
-// A hard seek posted during a WRAP supersedes it (generation only).
+// A hard seek while the worker is at its wrap takes its place.
 TEST_F(FeedEngine, SeekSupersedesAWrap) {
     Rig g;
     ASSERT_TRUE(g.open(fixturePath("a.wav")));
     g.s.setLoop(-1, 0, 0);
     g.s.start(0, A::StartKind::REVEAL);
     g.blockWrap = true;
-    for (int i = 0; i < 3000 && g.s.runningOrPendingJob() != A::JobKind::WRAP; i++) g.period();
-    ASSERT_EQ(g.s.runningOrPendingJob(), A::JobKind::WRAP);
+    for (int i = 0; i < 3000 && !(g.s.workerAtWrap() && g.s.reserveFrames() < 48000); i++) g.period();
+    ASSERT_TRUE(g.s.workerAtWrap());
+    ASSERT_EQ(g.s.ps(), A::Ps::PLAY);
     const uint64_t g0 = g.s.generation();
     const int64_t t = g.ctx.target + 3 * 48000;
     g.ctx.target = t;

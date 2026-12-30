@@ -376,6 +376,10 @@ AudioPlayer::AudioPlayer(   int port,
             nChannels = fileChannels;
         }
         
+#ifdef CUEMS_TEST_KNOBS
+        // before the worker starts: it goes back to the start of a short file at once
+        if (testknobs::knobs().failWrap) audioFile.failNextJob(AudioFstream::JobKind::WRAP);
+#endif
         // The feed engine: head cache, VR soxr, worker (E1)
         if (!audioFile.prepareFeed(sampleRate, bufferFrames, true)) {
             std::string str = "Error preparing the audio feed: " + audioPath;
@@ -388,9 +392,6 @@ AudioPlayer::AudioPlayer(   int port,
         core->setLatencyNs(latencyNs());
         core->setFollowing(mtcFollowFlag);
         core->setEndWaitMs(endWaitTime);
-#ifdef CUEMS_TEST_KNOBS
-        if (testknobs::knobs().failWrap) audioFile.failNextJob(AudioFstream::JobKind::WRAP);
-#endif
 
         // The trusted-tick seqlock's writer: mtcreceiver's tick callback (the MIDI thread)
         MtcReceiver::setTickCallback([this](long headMs, bool complete) {

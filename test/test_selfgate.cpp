@@ -113,8 +113,9 @@ struct SgRig {
                 }
                 head = h;
             }
+            f->holdWrap(blockWrap);
             c->callback(out.data(), N, now, head, tick);
-            if (runWorker && !(blockWrap && f->runningOrPendingJob() == A::JobKind::WRAP)) f->workerRunPending();
+            if (runWorker) f->workerRunPending();
             periodAt.push_back(rec.size());
             rec.insert(rec.end(), out.begin(), out.end());
             LogEvent e;
@@ -558,12 +559,13 @@ TEST(Selfgate, CancelDuringTheWrapSwitch)
     r.planTarget(K0, 0);
     r.follow();
     r.runTo(K0);
-    for (int i = 0; i < 400 && r.f->runningOrPendingJob() != A::JobKind::WRAP; i++) r.period(1);
-    ASSERT_TRUE(r.f->runningOrPendingJob() == A::JobKind::WRAP) << "the in-player wrap switch";
+    // in the head of a later pass, with the piece that follows it not there yet
+    for (int i = 0; i < 1200 && !(r.f->feedPassIndex() > 0 && !r.f->decAtH()); i++) r.period(1);
+    ASSERT_TRUE(r.f->feedPassIndex() > 0 && !r.f->decAtH()) << "the in-player wrap switch";
     ASSERT_TRUE(r.f->ps() == A::Ps::PLAY);
     const long at = (long)r.rec.size();
     r.cancel(41);
-    r.period(1);                     // applied with the WRAP still pending: the RESET replaces it
+    r.period(1);                     // applied with the worker still at its wrap: the RESET takes its place
     r.blockWrap = false;
     checkPlayCancel(r, 5, 41, at);
 }

@@ -366,7 +366,8 @@ TEST(SoxrFeeding, SmallPacketsFillEveryPeriod) {
     EXPECT_EQ(g.s.feed(), A::Feed::DECODER);
     EXPECT_EQ(g.shortPeriods, 0);
     EXPECT_EQ(g.s.shortFrames(), 0);
-    EXPECT_GT(most, 64);                                 // else this file does not test the limit
+    EXPECT_LE(most, 8);                                  // the reserve gives whole blocks: the size of a packet
+                                                         // does not reach the callback (it was more than 64 calls)
     unlink(path.c_str());
 }
 

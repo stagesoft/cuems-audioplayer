@@ -107,15 +107,36 @@ pair stays together; a video-only file next to an audio file of another length d
 gapless, MTC-locked loop with one period per file is rev 3 of 869ejxng3 + 1amfwm7e6cw
 (`cuems-RELATIONS/Plans/2026-10-19-audio-loop-varispeed-869ejxng3-1amfwm7e6cw.md`).
 
-**MKV is unsupported for AudioCues in the 869ejxng3 release (Ion, 2026-10-28)** — until the
-decode thread lands (ClickUp 1amfwm7fe42). The audio callback still demuxes and decodes in
-place; in a matroska file the audio packets sit between large video packets, so a callback
-occasionally reads past megabytes of video. Measured on test2 node01 (step 10, 30 Mb/s h264 +
-AAC mkv, 512-frame periods): one callback of 21.3 ms in 10 min (twice the 10.7 ms period →
-a jackd xrun) and 3.2 ms worst with a cold page cache (30 % of the period, over the 25 %
-budget). A cue on an mkv still plays and loops, but may click. Use mp4/mov/wav, or extract
-the audio. VideoCues on mkv are not affected (the videocomposer decodes in its own threads).
-JACK periods below 512 frames are unsupported for the same reason (same task).
+## The reserve: who reads the disk (1amfwm7qc8k + 1amfwm7fe42)
+
+The audio callback never touches the file. A worker thread owns the file, the decoder and the conversion buffer from
+`prepareFeed()` on, and writes decoded sound ahead of the callback in a ring (`src/decodedreserve.h`, one writer, one
+reader): **3 s** after the first second of the file, which has its own cache (`cache`, the *head*). A disk that stops for
+less than that is not heard. Until 0.0.3-17 the callback read and decoded by itself, and one pause of the disk of 20 ms
+cut the sound of **every** cue in the mix. Plan: `cuems-RELATIONS/Plans/2026-12-28-audioplayer-decode-thread-1amfwm7qc8k-1amfwm7fe42.md`.
+
+- **Pieces.** The ring holds the passes as a list of pieces (64), each closed with its reason: end of the file, cut at the
+  loop period, read error, no next pass. The worker goes back to the start by itself; a wrap is no longer a job.
+- **The callback's side** is `ringState`: HEAD (the head plays, the piece in front follows it), READING, LEAVING (the rest of
+  a piece is thrown away as it is written), NEXT, OUT. **From the moment a SEEK or RESET is posted the ring is OUT**, the
+  worker's alone, until the result of the *last* posted job is read (`postSeq`; a job stopped by `gen` does not count).
+- **A SEEK hands back as soon as its piece is open**, never waits for sound in it: with the ring full only the callback makes
+  room. The callback asks for 0.1 s after the target (`START_MIN_S`) before it starts, so a file read slower than it is
+  heard stays silent instead of stuttering.
+- **Waking.** The worker sleeps with the ring full, or with 3.25 s in hand counting the head of every pass behind the first
+  (`framesAhead()`: a loop of 1.01 s has 5 passes in hand and an almost empty ring); `fillWanted()` wakes it when 0.25 s is gone.
+- **Journal**: ERROR `the reserve ran out at <ms>: silent (waiting for the disk | the decoder is behind)`, then `sound back
+  after <n> ms`, in its place, not later; WARNING `the disk took <n> ms, <x> of 3.0 s left` when less than half is left.
+- **Same sound as before**: bit by bit at constant speed. While the lock loop corrects the speed the output differs by -99 dBFS
+  at most: soxr rounds differently when its input comes in blocks of other sizes (the old code against itself: -104).
+- **Tests**: `test_decodedreserve.cpp`, `test_reserve.cpp` (every block compared with a plain decode; the real thread held inside
+  a read). `cuems-RELATIONS/baselines/1amfwm7qc8k-disk-pause/faults/faults.py` puts wrong rules into the engine one by one and
+  says which test notices: run it after a change here.
+
+**MKV for AudioCues** was unsupported (Ion, 2026-10-28) because the callback read past megabytes of video between two audio
+packets (21.3 ms in one callback, 30 Mb/s file, test2 node01). With the reserve the callback reads nothing. **It becomes
+supported when AC7 of the plan has passed on that box**; until the plan says so, use mp4, mov or wav. JACK periods under 512
+frames are only measured, not supported.
 
 ## Field notes / gotchas
 

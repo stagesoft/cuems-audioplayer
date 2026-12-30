@@ -138,6 +138,8 @@ AudioFstream::AudioFstream( const string filename,
     lastSeekLead.store(INT64_MIN);
     inWorker = false;
     semInit = false;
+    slowestReadMs = 0.0;
+    slowWarnedMs = -1e12;
     resetFeedState();
 
     if ( !filename.empty() ) {
@@ -434,7 +436,10 @@ bool AudioFstream::decodeNextFrame()
             return false;
         }
         
-        ret = fileReader.readPacket(packet);
+        {
+            ReadMark mark(*this);
+            ret = fileReader.readPacket(packet);
+        }
         if (ret == AVERROR_EOF) {
             demuxEof = true;
             audioDecoder.sendPacket(nullptr);  // enter draining mode
@@ -589,7 +594,10 @@ bool AudioFstream::firstPacketSeek(bool atOpen)
     int64_t ts = AV_NOPTS_VALUE;
     for (int attempt = 0; attempt < 2; attempt++) {
         const int64_t target = (attempt == 0) ? INT64_MIN : streamFirstTs;
-        ret = avformat_seek_file(fc, audioStreamIndex, INT64_MIN, target, target, 0);
+        {
+            ReadMark mark(*this);
+            ret = avformat_seek_file(fc, audioStreamIndex, INT64_MIN, target, target, 0);
+        }
         if (ret < 0 && !atOpen) {
             // A refused INT64_MIN seek still gets the retry at the first pts
             if (attempt == 0 && streamFirstTsKnown) {
@@ -621,7 +629,10 @@ bool AudioFstream::firstPacketSeek(bool atOpen)
         fromFirstPacket = true;
 
         while (true) {
-            ret = fileReader.readPacket(packet);
+            {
+                ReadMark mark(*this);
+                ret = fileReader.readPacket(packet);
+            }
             if (ret < 0 || packet->stream_index == audioStreamIndex) {
                 break;
             }
@@ -1167,6 +1178,7 @@ void AudioFstream::resetFeedState()
 {
     cacheH = 0;
     lDec = -1;
+    codecFrame = 0;
     headerLen = 0;
     loopPasses = 1;
     loopNum = 0;
@@ -1181,8 +1193,16 @@ void AudioFstream::resetFeedState()
     cur = 0;
     feedPass = 0;
     soxrPristineFlag = true;
-    decAtHFlag = true;
-    decoderAtHTruth = true;
+    ringState = Rs::HEAD;
+    postSeq = 0;
+    wakeFrames = 1;
+    fillActive = fillClosed = fillSawFull = false;
+    workerLDec = -1;
+    fillPeriod.store(0);
+    fillMayWrap.store(true);
+    fillNeed.store(FILL_NOTHING);
+    workerIdle.store(false);
+    atWrap.store(false);
     seekFailed = false;
     seekTries = 0;
     retryFramesLeft = 0;
@@ -1267,11 +1287,12 @@ int64_t AudioFstream::nextSampleIndex() const
 }
 
 // Decode-and-discard until the next delivered sample is s. False on EOF (with
-// the stream not at s), an error, or a superseded job.
-bool AudioFstream::discardTo(int64_t s, bool checkGen, uint64_t g)
+// the stream not at s), an error, or when nobody wants it any more: a job
+// superseded (g: its generation), or a wrap with a job waiting (no g).
+bool AudioFstream::discardTo(int64_t s, const uint64_t* g)
 {
     while (true) {
-        if (checkGen && gen.load(std::memory_order_acquire) != g) {
+        if (g ? gen.load(std::memory_order_acquire) != *g : interrupted()) {
             return false;
         }
         if (conversionBufferPos >= conversionBufferUsed) {
@@ -1334,8 +1355,23 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
         }
     }
     cacheH = (int64_t)(cache.size() / ch);
-    decoderAtHTruth = true;
-    decAtHFlag = true;
+
+    // The reserve goes on where the head ends. A file that lives in the head
+    // needs none. 3 s, and 0.25 s more, so that 3 s are there when the worker is woken.
+    const AVCodecParameters* par = fileReader.getFormatContext()->streams[audioStreamIndex]->codecpar;
+    codecFrame = par->frame_size > 0 ? par->frame_size : 0;
+    size_t want = lDec >= 0 ? 0 : (size_t)std::ceil((RESERVE_S + RESERVE_WAKE_S) * fileSampleRate);
+    want = std::min(want, RESERVE_MAX_BYTES / (sizeof(float) * ch));
+    reserve.allocate(want, ch);
+    wakeFrames = std::max<size_t>(1, (size_t)((double)want * RESERVE_WAKE_S / (RESERVE_S + RESERVE_WAKE_S)));
+    workerLDec = lDec;
+    slowestReadMs = 0.0;
+    openPiece(cacheH);
+    if (lDec >= 0) {
+        closePiece(DecodedReserve::End::FILE_END);
+        fillActive = false;
+    }
+    ringState = Rs::HEAD;
 
     // Always-on variable-ratio soxr. The create-time ratio is the MAXIMUM:
     // set the nominal ratio at once, or the first period glides from +1 %.
@@ -1372,6 +1408,12 @@ bool AudioFstream::prepareFeed(unsigned outRate, unsigned periodFrames, bool thr
     CuemsLogger::getLogger()->logInfo("Feed ready: head cache " + std::to_string(cacheH) + " samples" +
         (lDec >= 0 ? " (whole file)" : "") + ", VR soxr " + std::to_string(fileSampleRate) + " -> " +
         std::to_string(outRate) + ", pos constant " + std::to_string(posC));
+    if (reserve.capacity() > 0) {
+        char b[96];
+        snprintf(b, sizeof b, "disk reserve: %.1f s, %.1f MB",
+                 (double)(reserve.capacity() - wakeFrames) / fileSampleRate, reserve.bytes() / 1e6);
+        CuemsLogger::getLogger()->logInfo(b);
+    }
     return true;
 }
 
@@ -1459,9 +1501,6 @@ void AudioFstream::setLoop(int passes, int64_t num, int64_t den)
         mode = LoopMode::ONCE;
     } else {
         const int64_t p = periodForStart();
-        AVCodecParameters* par = fileReader.getFormatContext() ?
-            fileReader.getFormatContext()->streams[audioStreamIndex]->codecpar : nullptr;
-        const int64_t codecFrame = (par && par->frame_size > 0) ? par->frame_size : 0;
         const int64_t minLoop = std::max<int64_t>(fileSampleRate / 10,
             (int64_t)std::ceil(2.0 * periodFramesFeed * rNom) + 2 * codecFrame);
         if (p > 0 && p < INF_SAMPLES && p < minLoop) {
@@ -1478,6 +1517,9 @@ void AudioFstream::setLoop(int passes, int64_t num, int64_t den)
     if (mode != before) {
         ev(EvType::MODE_CHANGED, (int64_t)mode);
     }
+    fillPeriod.store(pS, std::memory_order_release);
+    fillMayWrap.store(mode != LoopMode::OFF, std::memory_order_release);
+    nudgeWorker();
 }
 
 int AudioFstream::takeWrapCount()
@@ -1528,7 +1570,7 @@ bool AudioFstream::cacheOnly() const
 
 int64_t AudioFstream::cursor() const
 {
-    return (feedSrc == Feed::DECODER) ? nextSampleIndex() : cur;
+    return (feedSrc == Feed::DECODER && ringState != Rs::OUT) ? reserve.front().pos : cur;
 }
 
 double AudioFstream::pos() const
@@ -1538,7 +1580,7 @@ double AudioFstream::pos() const
 
 AudioFstream::JobKind AudioFstream::runningOrPendingJob() const
 {
-    for (int k : {1, 3, 2}) {   // SEEK, RESET, WRAP
+    for (int k : {1, 3}) {   // SEEK, RESET
         if (outstandingKind[k] > 0) return (JobKind)k;
     }
     return JobKind::NONE;
@@ -1573,15 +1615,10 @@ void AudioFstream::violate(int64_t code)
 ////////////////////////////////////////////
 void AudioFstream::post(JobKind k, int64_t tPass)
 {
-    if (k == JobKind::SEEK || k == JobKind::RESET) {
-        // T1: a start must never trust the values from before the post
-        soxrPristineFlag = false;
-        decAtHFlag = false;
-    }
-    if (k == JobKind::WRAP && mode == LoopMode::OFF) {
-        violate(5);
-        return;
-    }
+    // T1: a start must never trust the values from before the post, and the
+    // worker is about to empty the reserve
+    soxrPristineFlag = false;
+    ringState = Rs::OUT;
     const int p = pendingIdx.load(std::memory_order_acquire);
     const int h = holdingIdx.load(std::memory_order_acquire);
     int idx = 0;
@@ -1591,6 +1628,7 @@ void AudioFstream::post(JobKind k, int64_t tPass)
     jobs[idx].endAbs = endSamples();
     jobs[idx].pS = periodForStart();
     jobs[idx].gen = gen.load(std::memory_order_relaxed);
+    jobs[idx].seq = ++postSeq;
     const int old = pendingIdx.exchange(idx, std::memory_order_acq_rel);
     if (old >= 0) {
         outstandingKind[(int)jobs[old].kind]--;   // never taken: dropped, no result
@@ -1609,10 +1647,175 @@ void AudioFstream::post(JobKind k, int64_t tPass)
 void AudioFstream::workerLoop()
 {
     while (!workerQuit.load()) {
+        if (pendingIdx.load(std::memory_order_acquire) >= 0) {
+            runPendingJobs();
+            continue;
+        }
+        const unsigned seen = nudges.load();
+        if (fillStep()) continue;
+        workerIdle.store(true);
+        // whatever arrived before the line above did not post the semaphore
+        if (workerQuit.load() || pendingIdx.load() >= 0 || nudges.load() != seen || fillWanted()) {
+            workerIdle.store(false);
+            continue;
+        }
         sem_wait(&workerSem);
-        if (workerQuit.load()) break;
-        runPendingJobs();
+        workerIdle.store(false);
     }
+}
+
+AudioFstream::ReadMark::ReadMark(AudioFstream& s) : a(s), t0(nowMs())
+{
+    a.inRead.store(true, std::memory_order_relaxed);
+    if (a.readHook) a.readHook();
+}
+
+AudioFstream::ReadMark::~ReadMark()
+{
+    a.inRead.store(false, std::memory_order_relaxed);
+    a.slowestReadMs = std::max(a.slowestReadMs, nowMs() - t0);
+}
+
+// The worker drops what it is filling: a job is waiting, or the file closes
+bool AudioFstream::interrupted() const
+{
+    return workerQuit.load() || pendingIdx.load(std::memory_order_acquire) >= 0;
+}
+
+void AudioFstream::wakeWorker()
+{
+    if (threadedWorker && semInit && workerIdle.exchange(false)) sem_post(&workerSem);
+}
+
+void AudioFstream::nudgeWorker()
+{
+    nudges.fetch_add(1);
+    wakeWorker();
+}
+
+// The sound in hand after the piece that plays: what is in the ring, and the head of
+// every piece behind the first one, which is in memory already.
+size_t AudioFstream::framesAhead() const
+{
+    const unsigned used = DecodedReserve::PIECES - reserve.freePieces();
+    return reserveFrames() + (used > 1 ? (size_t)(used - 1) * (size_t)cacheH : 0);
+}
+
+// What wakes a worker that sleeps with the reserve full: 0.25 s taken from the
+// ring, or a pass left (short loops: the ring never fills, the passes in hand are enough)
+bool AudioFstream::fillWanted() const
+{
+    const int need = fillNeed.load();
+    return (need == FILL_FRAMES && reserve.freeFrames() >= wakeFrames) ||
+           (need == FILL_PASSES && framesAhead() + wakeFrames <= reserve.capacity());
+}
+
+void AudioFstream::openPiece(int64_t first)
+{
+    reserve.open(first);
+    fillActive = true;
+    fillClosed = false;
+    atWrap.store(false);
+}
+
+void AudioFstream::closePiece(DecodedReserve::End why)
+{
+    reserve.close(why);
+    fillClosed = true;
+    atWrap.store(true);
+}
+
+// A read that took so long that less than half of the reserve is left. Not
+// while it fills for the first time after a start: it is not full yet.
+void AudioFstream::warnSlowRead()
+{
+    const double ms = slowestReadMs;
+    slowestReadMs = 0.0;
+    if (ms <= 100.0 || !fillSawFull || reserveFrames() * 2 >= reserve.capacity()) return;
+    const double now = nowMs();
+    if (now - slowWarnedMs < 10000.0) return;
+    slowWarnedMs = now;
+    char b[96];
+    snprintf(b, sizeof b, "the disk took %.0f ms, %.1f of %.1f s left", ms,
+             (double)reserveFrames() / fileSampleRate, (double)(reserve.capacity() - wakeFrames) / fileSampleRate);
+    CuemsLogger::getLogger()->logWarning(b);
+}
+
+// One piece of work for the reserve: a decoded block, the end of a piece, or
+// the way back to the start of the file. False: nothing to do for now.
+bool AudioFstream::fillStep()
+{
+    fillNeed.store(FILL_NOTHING);
+    if (!fillActive || fillBudget.load() == 0) return false;
+    const int64_t p = fillPeriod.load(std::memory_order_acquire);
+    if (fillClosed) {
+        // the next pass: also for a cue that plays once, a /loop may still come
+        const bool headOnly = (workerLDec >= 0 && workerLDec <= cacheH) || (p > 0 && p <= cacheH);
+        if (headOnly || !fillMayWrap.load(std::memory_order_acquire) || wrapHeld.load()) return false;
+        if (framesAhead() >= reserve.capacity() || reserve.freePieces() == 0) {
+            fillSawFull = true;
+            fillNeed.store(FILL_PASSES);
+            return false;
+        }
+        // the first packet again, its pts asserted, the Opus pre-skip (firstPacketSeek);
+        // then decoded up to the end of the head
+        const double t0 = nowMs();
+        if (stepHook) stepHook(JobKind::WRAP, 1);
+        int fk = (int)JobKind::WRAP;
+        const bool inject = failNext.load() == fk && failNext.compare_exchange_strong(fk, 0);
+        if (inject || !firstPacketSeek(false) || !discardTo(cacheH, nullptr)) {
+            fillActive = false;
+            if (!inject && !errorState && interrupted()) return true;   // the job starts from nothing
+            // not an ERROR here: a cue that plays once does not need it; one that does says so (WRAP_FAILED)
+            CuemsLogger::getLogger()->logWarning("wrap failed: no further pass can be played");
+            openPiece(cacheH);
+            closePiece(DecodedReserve::End::NO_NEXT);
+            fillActive = false;
+            return true;
+        }
+        warnSlowRead();
+        openPiece(cacheH);
+        CuemsLogger::getLogger()->logDebug("job wrap done in " + std::to_string((int)(nowMs() - t0)) + " ms");
+        return true;
+    }
+    if (conversionBufferPos >= conversionBufferUsed) {
+        const int64_t endIdx = convKnown ? convStartSample + (int64_t)(conversionBufferUsed / fileChannels) : cacheH;
+        if (failRead.exchange(false)) errorState = true;
+        if (errorState || !refillConversionBuffer()) {
+            if (errorState) {
+                closePiece(DecodedReserve::End::READ_ERROR);
+                fillActive = false;
+            } else {
+                // closed before the seek back: a pause in that seek is not taken for an empty reserve
+                if (workerLDec < 0) workerLDec = endIdx;
+                closePiece(DecodedReserve::End::FILE_END);
+            }
+            return true;
+        }
+        warnSlowRead();
+    }
+    const int64_t nx = nextSampleIndex();
+    if (p > 0 && nx >= p) {                       // the cut at P_s applies from pass 1 (I14)
+        closePiece(DecodedReserve::End::CUT);
+        return true;
+    }
+    size_t avail = (conversionBufferUsed - conversionBufferPos) / fileChannels;
+    if (p > 0) avail = (size_t)std::min<int64_t>((int64_t)avail, p - nx);
+    const size_t n = reserve.write(conversionBuffer + conversionBufferPos, avail);
+    conversionBufferPos += n * fileChannels;
+    if (n == 0) {
+        fillSawFull = true;
+        fillNeed.store(FILL_FRAMES);
+        return false;
+    }
+    if (p > 0 && nx + (int64_t)n >= p) closePiece(DecodedReserve::End::CUT);
+    return true;
+}
+
+// The fake worker clock's filling (threaded=false); a waiting job goes first
+void AudioFstream::runFill()
+{
+    for (int left = fillBudget.load(); left != 0 && !interrupted() && fillStep(); left--) {}
 }
 
 void AudioFstream::runPendingJobs()
@@ -1635,7 +1838,11 @@ void AudioFstream::workerRunPending()
 {
     if (threadedWorker) return;
     int idx = pendingIdx.load(std::memory_order_acquire);
-    if (idx < 0 || resultReady.load(std::memory_order_acquire)) return;
+    if (idx < 0) {
+        runFill();
+        return;
+    }
+    if (resultReady.load(std::memory_order_acquire)) return;
     holdingIdx.store(idx, std::memory_order_release);
     if (!pendingIdx.compare_exchange_strong(idx, -1, std::memory_order_acq_rel)) {
         holdingIdx.store(-1, std::memory_order_release);
@@ -1644,6 +1851,7 @@ void AudioFstream::workerRunPending()
     const Job j = jobs[idx];
     runJob(j);
     holdingIdx.store(-1, std::memory_order_release);
+    runFill();
 }
 
 // Every step checks the generation first; a superseded job stops at the end
@@ -1678,6 +1886,13 @@ void AudioFstream::runJob(const Job& j)
     JobResult r;
     r.kind = j.kind;
     r.gen = j.gen;
+    r.seq = j.seq;
+    // The callback has let go of the reserve when it posted the job. Nothing is
+    // filled after a job that fails or is left behind, until the next one has
+    // opened a piece.
+    fillActive = fillSawFull = false;
+    atWrap.store(false);
+    reserve.reset();
     int fk = (int)j.kind;
     const bool inject = failNext.load() == fk && failNext.compare_exchange_strong(fk, 0);
     bool ok = true, abandoned = false;
@@ -1686,43 +1901,37 @@ void AudioFstream::runJob(const Job& j)
     case JobKind::SEEK:
         ok = midFileSeek(j, r);
         abandoned = (r.status == JobStatus::ABANDONED);
-        decoderAtHTruth = false;
-        break;
-    case JobKind::WRAP:
-        // 1-4: first-packet seek on the audio stream, flush, landing pts
-        // asserted, Opus pre-skip (firstPacketSeek); 5: decode-and-discard to H
-        if (!stepOk(j, 1)) { abandoned = true; break; }
-        decoderAtHTruth = false;
-        if (inject || !firstPacketSeek(false)) { ok = false; break; }
-        if (!stepOk(j, 5)) { abandoned = true; break; }
-        if (!discardTo(cacheH, true, j.gen)) {
-            if (gen.load() != j.gen) abandoned = true; else ok = false;
-            break;
-        }
-        decoderAtHTruth = true;
         break;
     case JobKind::RESET:
-        // 1: soxr_clear + ratio; 2: the decoder back at H if it is not there
+        // 1: soxr_clear + ratio; 2: the decoder back at the end of the head. A file
+        // that lives in the head has nothing after it.
         if (!stepOk(j, 1)) { abandoned = true; break; }
         clearSoxr();
         if (inject) { ok = false; break; }
-        if (!decoderAtHTruth) {
+        if (workerLDec < 0 || workerLDec > cacheH) {
             if (!stepOk(j, 2)) { abandoned = true; break; }
             if (!firstPacketSeek(false)) { ok = false; break; }
-            if (!discardTo(cacheH, true, j.gen)) {
+            if (!discardTo(cacheH, &j.gen)) {
                 if (gen.load() != j.gen) abandoned = true; else ok = false;
                 break;
             }
-            decoderAtHTruth = true;
+            openPiece(cacheH);
+        } else {
+            openPiece(cacheH);
+            closePiece(DecodedReserve::End::FILE_END);
+            fillActive = false;
         }
         break;
+    case JobKind::WRAP:             // never posted: the worker wraps by itself (fillStep)
     case JobKind::NONE:
         break;
     }
     if (inject && j.kind == JobKind::SEEK && !abandoned) ok = false;
+    if (abandoned || !ok) fillActive = false;
     r.status = abandoned ? JobStatus::ABANDONED : (ok ? JobStatus::DONE : JobStatus::FAILED);
     r.ms = nowMs() - t0;
-    r.lDec = lDec;
+    r.lDec = workerLDec;
+    slowestReadMs = 0.0;            // a job's reads are not the reserve's
     static const char* names[] = {"none", "seek", "wrap", "reset"};
     if (r.status == JobStatus::FAILED) {
         CuemsLogger::getLogger()->logError(std::string(names[(int)j.kind]) + " failed");
@@ -1775,8 +1984,12 @@ bool AudioFstream::midFileSeek(const Job& j, JobResult& r)
         if (!stepOk(j, 1)) { r.status = JobStatus::ABANDONED; return false; }
         if (a > 0) seekRetries.fetch_add(1);
         const Attempt& at = attempts[a];
-        const int ret = avformat_seek_file(fc, at.si, INT64_MIN, toTs(at.si, at.at), toTs(at.si, std::max(at.at, tp)),
-                                           AVSEEK_FLAG_BACKWARD);
+        int ret = 0;
+        {
+            ReadMark mark(*this);
+            ret = avformat_seek_file(fc, at.si, INT64_MIN, toTs(at.si, at.at), toTs(at.si, std::max(at.at, tp)),
+                                     AVSEEK_FLAG_BACKWARD);
+        }
         if (!stepOk(j, 2)) { r.status = JobStatus::ABANDONED; return false; }
         audioDecoder.flush();
         conversionBufferUsed = conversionBufferPos = 0;
@@ -1817,7 +2030,7 @@ bool AudioFstream::midFileSeek(const Job& j, JobResult& r)
         if (lt < landing) break;                 // crossed P_s: the pickup re-runs h.4 (T7)
         const int64_t want = lt - lead;
         if (nx >= want) break;
-        if (!discardTo(std::min(want, nx + 4096), true, j.gen)) {
+        if (!discardTo(std::min(want, nx + 4096), &j.gen)) {
             if (gen.load() != j.gen) { r.status = JobStatus::ABANDONED; return false; }
             if (errorState) return false;
             r.hitEof = true;
@@ -1827,12 +2040,20 @@ bool AudioFstream::midFileSeek(const Job& j, JobResult& r)
     // 4: soxr_clear + set ratio, on the worker (L10)
     if (!stepOk(j, 4)) { r.status = JobStatus::ABANDONED; return false; }
     clearSoxr();
-    // 5: stage
-    r.landing = r.hitEof ? (lDec >= 0 ? lDec : landing) : nextSampleIndex();
-    if (r.hitEof && lDec < 0 && convKnown) {
-        lDec = convStartSample + (int64_t)(conversionBufferUsed / fileChannels);
+    // 5: a piece from here on. It is handed back at once and filled afterwards: with
+    // the ring full only the callback makes room, so nothing is waited for here.
+    if (!r.pastEnd) {
+        if (r.hitEof) {
+            if (workerLDec < 0 && convKnown) {
+                workerLDec = convStartSample + (int64_t)(conversionBufferUsed / fileChannels);
+            }
+            r.landing = workerLDec >= 0 ? workerLDec : landing;
+        } else {
+            r.landing = nextSampleIndex();
+        }
+        openPiece(r.landing);
+        if (r.hitEof) closePiece(DecodedReserve::End::FILE_END);
     }
-    if (!r.hitEof && !r.pastEnd) r.landing = nextSampleIndex();
     r.status = JobStatus::DONE;
     return true;
 }
@@ -1870,16 +2091,10 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
         if (r.lDec >= 0 && lDec < 0) {
             lDec = r.lDec;
         }
-        const bool current = (r.gen == gen.load()) && r.status != JobStatus::ABANDONED;
+        // a newer job may be emptying the reserve already: its result is the one that counts
+        const bool current = (r.gen == gen.load()) && r.seq == postSeq && r.status != JobStatus::ABANDONED;
         if (!current) {
-            // E17: superseded. h.2: an abandoned SEEK/RESET leaves soxr FED, dec MID;
-            // an abandoned WRAP leaves dec MID
-            if (r.kind == JobKind::SEEK || r.kind == JobKind::RESET) {
-                soxrPristineFlag = false;
-                decAtHFlag = false;
-            } else if (r.kind == JobKind::WRAP) {
-                decAtHFlag = false;
-            }
+            // E17: superseded: soxr stays FED and the reserve out of use (post())
             // E4 in SEEKING: the waiting start re-runs h.4 when the worker hands back
             if (psState == Ps::SEEKING && waitingStart && outstanding == 0) {
                 waitingStart = false;
@@ -1889,7 +2104,7 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
             switch (r.kind) {
             case JobKind::RESET:
                 soxrPristineFlag = true;
-                decAtHFlag = true;
+                ringState = Rs::HEAD;
                 if (psState == Ps::SEEKING && waitingStart) {
                     // N10: re-run from step 0 with the live target
                     waitingStart = false;
@@ -1898,7 +2113,7 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
                 break;
             case JobKind::SEEK:
                 soxrPristineFlag = true;
-                decAtHFlag = false;
+                ringState = Rs::READING;
                 if (psState != Ps::SEEKING) {
                     violate(15);
                 } else if (r.pastEnd) {
@@ -1914,8 +2129,6 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
                 }
                 break;
             case JobKind::WRAP:
-                decAtHFlag = true;          // waits for E14 in PLAY
-                break;
             case JobKind::NONE:
                 break;
             }
@@ -1923,7 +2136,6 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
             // E16
             switch (r.kind) {
             case JobKind::SEEK:
-                decAtHFlag = false;
                 if (psState == Ps::SEEKING) {
                     ev(EvType::SEEK_FAILED, ++seekTries);
                     if (seekTries == 1) {
@@ -1937,8 +2149,6 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
                 break;
             case JobKind::RESET:
                 ev(EvType::RESET_FAILED);
-                soxrPristineFlag = false;
-                decAtHFlag = false;
                 if (psState == Ps::SEEKING && waitingStart) {
                     waitingStart = false;
                     const int64_t p = periodForStart();
@@ -1948,18 +2158,6 @@ void AudioFstream::serviceWorker(const LiveCtx& ctx)
                 }
                 break;
             case JobKind::WRAP:
-                // mode off latched; in PLAY the cursor reaching H takes the E13 path (T5)
-                offLatched = true;
-                if (mode != LoopMode::OFF) {
-                    mode = LoopMode::OFF;
-                    ev(EvType::MODE_CHANGED, (int64_t)mode);
-                }
-                ev(EvType::WRAP_FAILED);
-                decAtHFlag = false;
-                if (psState == Ps::PLAY) {
-                    wrapFailed = true;
-                }
-                break;
             case JobKind::NONE:
                 break;
             }
@@ -1994,6 +2192,7 @@ void AudioFstream::pickup(const LiveCtx& ctx, const JobResult& r)
     const int64_t tp = (looping() && p < INF_SAMPLES) ? t % p : t;
     if (lDec >= 0 && p > lDec && tp >= lDec && p < INF_SAMPLES) {
         beginOutput(t, tp, Feed::PAD, StartKind::OFFSET, false);   // the target is in the pad (T8)
+        ringState = Rs::LEAVING;                  // its piece is behind it: the next one meanwhile
         return;
     }
     if (tp < r.landing) {                         // T7: crossed P_s during the job
@@ -2002,7 +2201,7 @@ void AudioFstream::pickup(const LiveCtx& ctx, const JobResult& r)
         start(t, StartKind::OFFSET);
         return;
     }
-    chasing = true;                               // the bounded discard finishes the chase
+    chasing = true;                               // chaseTarget() finishes it
     chaseLanding = r.landing;
 }
 
@@ -2020,7 +2219,7 @@ void AudioFstream::start(int64_t t, StartKind kind)
     if (t < 0) {
         outPlay = false;
         psState = Ps::HOLD;
-        if (!soxrPristineFlag || !decAtHFlag) {
+        if (!soxrPristineFlag || ringState != Rs::HEAD) {
             post(JobKind::RESET);
         }
         return;
@@ -2054,7 +2253,7 @@ void AudioFstream::start(int64_t t, StartKind kind)
     }
     const bool pad = (lDec >= 0 && p < INF_SAMPLES && p > lDec && tp >= lDec);
     if (cacheStart || pad) {
-        if (soxrPristineFlag && (decAtHFlag || pad) && outstandingKind[1] == 0 && outstandingKind[3] == 0) {
+        if (soxrPristineFlag && ringState == Rs::HEAD && outstandingKind[1] == 0 && outstandingKind[3] == 0) {
             const bool clean = (kind == StartKind::REVEAL && wasHold && !resetAfterStart);
             beginOutput(t, tp, pad ? Feed::PAD : Feed::CACHE, kind, clean);
         } else {
@@ -2086,8 +2285,8 @@ void AudioFstream::start(int64_t t, StartKind kind)
 bool AudioFstream::cleanZeroStartPossible() const
 {
     if (!feedReady || psState != Ps::HOLD) return false;
-    // a clean start needs soxr pristine and the decoder at H, no SEEK or RESET outstanding
-    if (!soxrPristineFlag || !decAtHFlag || outstandingKind[1] != 0 || outstandingKind[3] != 0) return false;
+    // a clean start needs soxr pristine and the reserve at the head's end, no SEEK or RESET outstanding
+    if (!soxrPristineFlag || ringState != Rs::HEAD || outstandingKind[1] != 0 || outstandingKind[3] != 0) return false;
     if (endSamples() <= 0) return false;
     // sample 0 is a cache start (start()'s step 3 at tp = 0)
     const int64_t p = periodForStart();
@@ -2155,6 +2354,10 @@ void AudioFstream::beginOutput(int64_t t, int64_t tPass, Feed src, StartKind kin
     ev(src == Feed::DECODER ? EvType::SEEK_PICKUP : EvType::CACHE_START,
        evTarget != INT64_MIN ? evTarget : t, originAbs, (int)kind);
     resetAfterStart = false;
+    if (lateAtFrames >= 0) {       // the sound is back after a late hand-over
+        ev(EvType::HANDOVER_LATE, (framesOut - lateAtFrames) * 1000 / std::max(1u, outRateFeed), 1);
+        lateAtFrames = -1;
+    }
 }
 
 // /cancelstart (869feynrj, plan section 4.1d): the engine's cancel is final.
@@ -2196,6 +2399,7 @@ void AudioFstream::enterPastEnd(bool drain)
     psState = Ps::PASTEND;
     passesAtEnd = loopPasses;
     chasing = false;
+    lateAtFrames = -1;
     if (!drain) {
         outPlay = false;
     } else {
@@ -2211,6 +2415,7 @@ void AudioFstream::enterPastEnd(bool drain)
 
 void AudioFstream::stopOutput()
 {
+    lateAtFrames = -1;        // silent by an order now
     switch (psState) {
     case Ps::PLAY:
         outPlay = false;
@@ -2263,6 +2468,7 @@ bool AudioFstream::reenable(int64_t target)
     if (morePasses || (e < INF_SAMPLES && target < e - margin) || e >= INF_SAMPLES) {
         psState = Ps::HOLD;
         outPlay = false;
+        feedSrc = Feed::ENDED;               // the end may still be ringing out: it stops here
         return true;
     }
     return false;
@@ -2286,13 +2492,63 @@ void AudioFstream::onE12orE13()
         feedPass++;
         cur = 0;
         feedSrc = Feed::CACHE;            // soxr continuous, no clear
-        if (!cacheOnly()) {
-            post(JobKind::WRAP);
-        }
+        // At the head's end the piece in hand is already the right one (a pass that was
+        // only the pad); a piece already left is not left twice.
+        if (ringState == Rs::READING) ringState = Rs::LEAVING;
+        advanceRing();
     } else {
         feedSrc = Feed::DRAIN;
         enterPastEnd(true);
     }
+}
+
+// The rest of a piece is thrown away as it is written, which gives the worker
+// room; behind it comes the next one, whose first frame follows the head.
+void AudioFstream::advanceRing()
+{
+    if (ringState == Rs::LEAVING) {
+        const DecodedReserve::Front f = reserve.front();
+        if (!f.there) {
+            ringState = Rs::NEXT;
+        } else if (f.end == DecodedReserve::End::OPEN) {
+            reserve.take((size_t)(f.upTo - f.pos));
+        } else {
+            reserve.dropFront(f);
+            ringState = Rs::NEXT;
+        }
+    }
+    if (ringState == Rs::NEXT) {
+        const DecodedReserve::Front f = reserve.front();
+        if (!f.there) return;
+        if (f.end != DecodedReserve::End::NO_NEXT) {
+            ringState = Rs::HEAD;
+        } else if (psState == Ps::PLAY && feedSrc == Feed::CACHE && !cacheOnly() && !wrapFailed) {
+            // the worker could not go back to the start: off latched; the cursor
+            // reaching H takes the E13 path (T5)
+            offLatched = true;
+            fillMayWrap.store(false, std::memory_order_release);
+            if (mode != LoopMode::OFF) {
+                mode = LoopMode::OFF;
+                ev(EvType::MODE_CHANGED, (int64_t)mode);
+            }
+            ev(EvType::WRAP_FAILED);
+            wrapFailed = true;
+        }
+    }
+}
+
+// E18: nothing more to play: the next piece is not there at the end of the head,
+// or the reserve ran out. Silence, and a SEEK to the live target.
+void AudioFstream::handoverLate(const LiveCtx& ctx, bool newPeriod)
+{
+    ev(EvType::HANDOVER_LATE, cursor(), 0, newPeriod ? 2 : inRead.load(std::memory_order_relaxed) ? 1 : 0);
+    outPlay = false;
+    psState = Ps::SEEKING;
+    gen.fetch_add(1);
+    lateAtFrames = framesOut;
+    const int64_t t = ctx.target;
+    const int64_t ps = periodForStart();
+    post(JobKind::SEEK, (looping() && ps < INF_SAMPLES && t >= 0) ? t % ps : std::max<int64_t>(0, t));
 }
 
 // Points ptr/avail at the next input of the current source, firing the
@@ -2312,24 +2568,17 @@ bool AudioFstream::feedInput(const float*& ptr, size_t& avail, const LiveCtx& ct
             return true;
         }
         if (!co) {
+            advanceRing();
             if (wrapFailed) {                       // h.2 WRAP failure at H: fade out, E13 path (T5)
                 feedSrc = Feed::DRAIN;
                 enterPastEnd(true);
                 return false;
             }
-            if (decAtHFlag && outstandingKind[2] == 0 && outstandingKind[3] == 0 && outstanding == 0) {
+            if (ringState == Rs::HEAD && outstanding == 0) {
                 feedSrc = Feed::DECODER;            // E14: continuous, no fade, no clear
                 return false;
             }
-            // E18: late handover
-            outPlay = false;
-            psState = Ps::SEEKING;
-            gen.fetch_add(1);
-            lateAtFrames = framesOut;
-            ev(EvType::HANDOVER_LATE, cur);
-            const int64_t t = ctx.target;
-            const int64_t ps = periodForStart();
-            post(JobKind::SEEK, (looping() && ps < INF_SAMPLES && t >= 0) ? t % ps : std::max<int64_t>(0, t));
+            handoverLate(ctx);
             return false;
         }
         if (cur >= p) {
@@ -2359,46 +2608,56 @@ bool AudioFstream::feedInput(const float*& ptr, size_t& avail, const LiveCtx& ct
             post(JobKind::SEEK, (looping() && ps < INF_SAMPLES && t >= 0) ? t % ps : std::max<int64_t>(0, t));
             return false;
         }
-        const int64_t nx0 = nextSampleIndex();
-        if (pS > 0 && nx0 != INT64_MIN && nx0 >= pS) {   // the cut at P_s applies from pass 1 (I14)
+        const DecodedReserve::Front f = reserve.front();
+        if (!f.there) {
+            violate(2);
+            handoverLate(ctx);
+            return false;
+        }
+        if (pS > 0 && f.pos >= pS) {                // the cut at P_s applies from pass 1 (I14)
             onE12orE13();
             return false;
         }
-        if (conversionBufferPos >= conversionBufferUsed) {
-            const int64_t endIdx = convKnown ? convStartSample + (int64_t)(conversionBufferUsed / ch) : INT64_MIN;
-            if (!refillConversionBuffer()) {
-                decoderAtHTruth = false;
-                if (errorState) {
-                    feedSrc = Feed::DRAIN;
-                    enterPastEnd(true);
-                    return false;
-                }
-                // E24, the first EOF
-                if (lDec < 0) {
-                    lDec = endIdx;
-                    ev(EvType::FIRST_EOF, lDec);
-                }
-                if (!lpChecked && pS > 0) {
-                    lpChecked = true;
-                    if (std::llabs(pS - lDec) > (int64_t)fileSampleRate / 1000) {
-                        ev(EvType::LP_MISMATCH, pS, lDec);   // once per file: the pad (WARNING, R17)
-                    }
-                }
-                cur = lDec;
-                if (periodSamples() > lDec) {
-                    feedSrc = Feed::PAD;
-                } else {
-                    onE12orE13();
-                }
+        if (f.pos >= f.upTo) {
+            switch (f.end) {
+            case DecodedReserve::End::OPEN:         // the reserve ran out
+                handoverLate(ctx);
                 return false;
+            case DecodedReserve::End::CUT:          // the period is longer now than when this was cut
+                handoverLate(ctx, true);
+                return false;
+            case DecodedReserve::End::READ_ERROR:
+            case DecodedReserve::End::NO_NEXT:
+                feedSrc = Feed::DRAIN;
+                enterPastEnd(true);
+                return false;
+            case DecodedReserve::End::FILE_END:
+                break;
             }
+            // E24, the first EOF
+            if (lDec < 0) {
+                lDec = f.upTo;
+                ev(EvType::FIRST_EOF, lDec);
+            }
+            if (!lpChecked && pS > 0) {
+                lpChecked = true;
+                if (std::llabs(pS - lDec) > (int64_t)fileSampleRate / 1000) {
+                    ev(EvType::LP_MISMATCH, pS, lDec);   // once per file: the pad (WARNING, R17)
+                }
+            }
+            cur = lDec;
+            ringState = Rs::LEAVING;
+            if (periodSamples() > lDec) {
+                feedSrc = Feed::PAD;
+            } else {
+                onE12orE13();
+            }
+            return false;
         }
-        const int64_t nx = nextSampleIndex();
-        avail = (conversionBufferUsed - conversionBufferPos) / ch;
-        if (pS > 0 && nx != INT64_MIN) {
-            avail = (size_t)std::min<int64_t>((int64_t)avail, pS - nx);
+        ptr = reserve.peek(f, avail);
+        if (pS > 0) {
+            avail = (size_t)std::min<int64_t>((int64_t)avail, pS - f.pos);
         }
-        ptr = conversionBuffer + conversionBufferPos;
         return true;
     }
     case Feed::PAD: {
@@ -2420,11 +2679,59 @@ bool AudioFstream::feedInput(const float*& ptr, size_t& avail, const LiveCtx& ct
 void AudioFstream::consumeInput(size_t n)
 {
     if (feedSrc == Feed::DECODER) {
-        conversionBufferPos += n * fileChannels;
-        decoderAtHTruth = false;
-        decAtHFlag = false;
+        reserve.take(n);
+        if (n > 0) ringState = Rs::READING;
     } else {
         cur += (int64_t)n;
+    }
+}
+
+// After a SEEK: the live target is looked for in what the worker writes, once
+// per period. What comes before it is thrown away, so the worker always has room
+// and gets to it; the sound starts with START_MIN_S written after it, so a file
+// that is read slower than it is heard stays silent instead of stuttering.
+void AudioFstream::chaseTarget(size_t, const LiveCtx& ctx)
+{
+    const int64_t p = periodForStart();
+    const int64_t t = ctx.target;
+    if (t < 0) {
+        start(t, StartKind::OFFSET);
+        return;
+    }
+    const int64_t tp = (looping() && p < INF_SAMPLES) ? t % p : t;
+    const DecodedReserve::Front f = reserve.front();
+    if (!f.there || tp < f.pos) {                 // crossed P_s, or the target went back
+        psState = Ps::HOLD;
+        start(t, StartKind::OFFSET);
+        return;
+    }
+    if (tp < f.upTo) {
+        reserve.take((size_t)(tp - f.pos));
+        if (f.end != DecodedReserve::End::OPEN || f.upTo - tp >= (int64_t)(START_MIN_S * fileSampleRate)) {
+            chasing = false;
+            beginOutput(t, tp, Feed::DECODER, StartKind::OFFSET, false);
+        }
+        return;
+    }
+    if (f.end == DecodedReserve::End::OPEN) {
+        reserve.take((size_t)(f.upTo - f.pos));
+        return;
+    }
+    // the target is past the end of a closed piece
+    chasing = false;
+    if (f.end == DecodedReserve::End::CUT && tp < p) {   // cut at a shorter period than today's
+        psState = Ps::HOLD;
+        start(t, StartKind::OFFSET);
+        return;
+    }
+    if (f.end == DecodedReserve::End::FILE_END && lDec < 0) lDec = f.upTo;
+    if (lDec >= 0 && p > lDec && tp >= lDec) {
+        beginOutput(t, tp, Feed::PAD, StartKind::OFFSET, false);
+        ringState = Rs::LEAVING;
+    } else {
+        enterPastEnd(false);
+        feedSrc = Feed::ENDED;
+        post(JobKind::RESET);
     }
 }
 
@@ -2459,49 +2766,9 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
             post(JobKind::SEEK, (looping() && p < INF_SAMPLES && t >= 0) ? t % p : std::max<int64_t>(0, t));
         }
     }
-    // the bounded discard after a pickup: at most 8 codec frames (or 4 periods) per period
-    if (psState == Ps::SEEKING && chasing && outstanding == 0) {
-        AVCodecParameters* par = fileReader.getFormatContext()->streams[audioStreamIndex]->codecpar;
-        const int64_t bound = std::max<int64_t>(8 * (int64_t)std::max(par->frame_size, 0),
-                                                (int64_t)(4 * frames * rNom));
-        const int64_t p = periodForStart();
-        const int64_t t = ctx.target;
-        if (t < 0) {
-            start(t, StartKind::OFFSET);
-        } else {
-            const int64_t tp = (looping() && p < INF_SAMPLES) ? t % p : t;
-            const int64_t nx = nextSampleIndex();
-            if (nx == INT64_MIN || tp < chaseLanding) {
-                psState = Ps::HOLD;
-                start(t, StartKind::OFFSET);
-            } else {
-                const int64_t to = std::min(tp, nx + bound);
-                const bool ok = discardTo(to, false, 0);
-                if (ok && to == tp) {
-                    chasing = false;
-                    const bool late = lateAtFrames >= 0;
-                    beginOutput(t, tp, Feed::DECODER, StartKind::OFFSET, false);
-                    if (late) {
-                        ev(EvType::HANDOVER_LATE, (framesOut - lateAtFrames) * 1000 / std::max(1u, outRateFeed), 1);
-                        lateAtFrames = -1;
-                    }
-                } else if (!ok) {
-                    // EOF inside the chase: the target is past the decoded length
-                    chasing = false;
-                    if (lDec < 0 && convKnown) {
-                        lDec = convStartSample + (int64_t)(conversionBufferUsed / ch);
-                    }
-                    if (lDec >= 0 && p > lDec && tp >= lDec) {
-                        beginOutput(t, tp, Feed::PAD, StartKind::OFFSET, false);
-                    } else {
-                        enterPastEnd(false);
-                        feedSrc = Feed::ENDED;
-                        post(JobKind::RESET);
-                    }
-                }
-            }
-        }
-    }
+    if (!threadedWorker) runFill();               // the fake worker clock
+    if (psState == Ps::SEEKING && chasing && outstanding == 0) chaseTarget(frames, ctx);
+    if (psState == Ps::PLAY) advanceRing();
 
     const bool playedThisCall = (psState == Ps::PLAY && outPlay);
     // selfgate's padded start: K zero frames first, soxr writes from out + K (4.1b)
@@ -2626,6 +2893,7 @@ size_t AudioFstream::process(float* out, size_t frames, double ratio, const Live
         }
     }
     checkInvariants();
+    if (ringState != Rs::OUT && fillWanted()) wakeWorker();
     return frames;
 }
 
@@ -2634,7 +2902,7 @@ void AudioFstream::checkInvariants()
     if (outPlay && !(psState == Ps::PLAY || (psState == Ps::PASTEND && feedSrc == Feed::DRAIN))) violate(3);
     if (feedSrc == Feed::DRAIN && psState != Ps::PASTEND) violate(4);
     if (psState == Ps::PLAY && feedSrc == Feed::DECODER && outstanding > 0) violate(1);
-    if (psState == Ps::PLAY && outstandingKind[2] > 0 && feedSrc != Feed::CACHE) violate(6);
+    if (psState == Ps::PLAY && ringState == Rs::OUT) violate(6);
     if (mode == LoopMode::OFF && wrapsLeft() != 0) violate(7);
     if (originAbs < 0 || passIdx < 0) violate(8);
     if (outstanding < 0 || outstanding > 2) violate(9);
