@@ -1,3 +1,22 @@
+cuems-audioplayer (0.0.3-17) bookworm; urgency=medium
+
+  * A pause of the disk of up to 3 s is not heard. A thread reads and decodes
+    3 s ahead, also through a loop, and the sound callback never touches the
+    file. Before, one player that waited for the disk silenced every sound of
+    the machine. A longer pause silences only its own cue, which comes back by
+    itself; the journal then says "the reserve ran out" and "sound back". Each
+    player takes about 1.3 MB more. PR #14 (1amfwm7qc8k, 1amfwm7fe42).
+  * Files of 96, 176.4 and 192 kHz no longer buzz. PR #13 (1amfwm7qc41).
+  * A start again while the end of the file still rings out no longer writes a
+    false ERROR "feed invariant violated (code 4)" (1amfwm7qc8k).
+  * Known limit: with 8 sounds at once the callback can take over 25 % of its
+    period (29 %, no cut heard) until cuems-node-engine.service gives the
+    players real-time priority, in cuems-common (1amfwm7u97r).
+  * UPGRADE NOTE: with no project running, stop cuems-node-engine, install,
+    and start it again (1amfwm7qc8k).
+
+ -- Ion Reguera <ion@stagelab.coop>  Wed, 30 Dec 2026 11:36:40 +0100
+
 cuems-audioplayer (0.0.3-16) bookworm; urgency=medium
 
   * Merge rc_1 into debian/bookworm (0.0.3-16, 869feynrj Phase A, PR #11):
