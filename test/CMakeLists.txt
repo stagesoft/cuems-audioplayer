@@ -33,6 +33,8 @@ add_executable(audioplayer_tests
     test_audioplayer.cpp
     test_step0_gate.cpp
     test_audiofstream_feed.cpp
+    test_decodedreserve.cpp
+    test_reserve.cpp
     test_soxr_feeding.cpp
     test_lockloop.cpp
     test_h3_table.cpp

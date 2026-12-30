@@ -12,6 +12,11 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
+#if defined(__SSE2__)
+#include <pmmintrin.h>
+#endif
 #include "feed_test_util.h"
 
 using namespace feedtest;
@@ -266,5 +271,185 @@ TEST(SoxrFeeding, TheEndDrainPlaysTheLastContentSample) {
             }
         }
         std::remove(path.c_str());
+    }
+}
+
+// ---- 1amfwm7qc41: files over 88.2 kHz. The create-time ratio 1.01 x (file / output) gives soxr
+// one halving stage more each time it passes 2, 4, 8, and each stage holds more input.
+
+namespace {
+
+// The healthy queue with n halving stages in use: 241, 601, 1321
+double fifoLevel(int n) { return 241.0 + 360.0 * ((1 << n) - 1); }
+
+std::string toneWav(unsigned rate, double seconds, unsigned ch = 1)
+{
+    const size_t n = (size_t)(rate * seconds);
+    std::vector<float> x(n * ch);
+    for (size_t i = 0; i < n; i++)
+        for (unsigned c = 0; c < ch; c++) x[i * ch + c] = 0.2f * (float)std::sin(2.0 * M_PI * 440.0 * i / rate);
+    const std::string path = tmpPath("tone" + std::to_string(rate) + "x" + std::to_string(ch));
+    writeWavF32(path, rate, ch, x);
+    return path;
+}
+
+}  // namespace
+
+// AC4. At 96 and 192 kHz the ratio is exactly 2 or 4 and the speed correction moves it across:
+// the queue steps between two levels, both healthy. A change here means another libsoxr.
+TEST(SoxrFeeding, FifoLevelsByFileRate) {
+    struct { unsigned rate; int slow, fast; } const cases[] = {{48000, 0, 0}, {96000, 0, 1}, {192000, 1, 2}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.rate);
+        const std::string path = toneWav(c.rate, 12);
+        Rig g;
+        ASSERT_TRUE(g.open(path));
+        g.s.setLoop(-1, 0, 0);
+        g.s.start(0, A::StartKind::REVEAL);
+        for (int pass = 0; pass < 3; pass++) {
+            for (double ppm : {-3000.0, 3000.0}) {
+                const double want = fifoLevel(ppm < 0 ? c.slow : c.fast);
+                for (int k = 0; k < 150; k++) {
+                    g.period(g.r * (1.0 + ppm * 1e-6));
+                    if (k >= 50) ASSERT_NEAR(g.s.fifo(), want, 10.0) << "ppm " << ppm << " period " << k << " pass " << pass;
+                }
+            }
+            if (pass < 2) {                             // and after a seek
+                g.ctx.target = (int64_t)(4 + 3 * pass) * c.rate;
+                g.s.offsetChanged(g.ctx.target);
+                ASSERT_TRUE(g.untilPlay());
+            }
+        }
+        EXPECT_EQ(g.shortPeriods, 0);
+        unlink(path.c_str());
+    }
+}
+
+// AC9. The padded start may leave the period's last 1 to 4 frames only: soxr then has to be filled
+// with calls that ask for that little.
+TEST(SoxrFeeding, AStartWithFewFramesLeftFillsThem) {
+    for (unsigned rate : {44100u, 48000u, 96000u, 192000u}) {
+        const std::string path = toneWav(rate, 3);
+        for (int left = 1; left <= 4; left++) {
+            SCOPED_TRACE(std::to_string(rate) + " Hz, " + std::to_string(left) + " frames left");
+            Rig g;
+            ASSERT_TRUE(g.open(path));
+            g.s.setLoop(1, 0, 0);
+            const int64_t t = -(int64_t)std::llround((g.N - left) * g.r);
+            ASSERT_TRUE(g.s.startPadded(t, A::StartKind::REVEAL, g.r, g.N));
+            const size_t want = g.N - (size_t)std::llround(-t / g.r);   // t is whole input frames: at 44.1 kHz one more or less
+            g.period();
+            EXPECT_EQ(g.s.lastPeriodProduced(), want);
+            EXPECT_EQ(g.s.shortFrames(), 0);
+            for (int k = 0; k < 20; k++) {
+                g.period();
+                EXPECT_EQ(g.s.lastPeriodProduced(), (size_t)g.N);
+            }
+        }
+        unlink(path.c_str());
+    }
+}
+
+// AC9. Many channels: the WAV demuxer (libavformat 59.27, bookworm) gives packets of 4096 bytes, 32
+// frames with 32 channels.
+TEST(SoxrFeeding, SmallPacketsFillEveryPeriod) {
+    const std::string path = toneWav(192000, 2.5, 32);
+    Rig g;
+    ASSERT_TRUE(g.open(path));
+    g.s.setLoop(1, 0, 0);
+    g.s.start(0, A::StartKind::REVEAL);
+    int most = 0;
+    for (int k = 0; k < 220; k++) {                      // 2.3 s: past the head cache, in the decoder
+        g.period(g.r * (1.0 + 200e-6 * std::sin(2.0 * M_PI * k / 100.0)));
+        most = std::max(most, g.s.lastPeriodCalls());
+    }
+    EXPECT_EQ(g.s.feed(), A::Feed::DECODER);
+    EXPECT_EQ(g.shortPeriods, 0);
+    EXPECT_EQ(g.s.shortFrames(), 0);
+    EXPECT_LE(most, 8);                                  // the reserve gives whole blocks: the size of a packet
+                                                         // does not reach the callback (it was more than 64 calls)
+    unlink(path.c_str());
+}
+
+// AC12. What a period with many calls costs: figures for the slowest box, no limit asserted.
+TEST(SoxrFeeding, CostOfThePeriodsWithManyCalls) {
+    const auto cost = [](Rig& g, double ratio, int& calls) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        g.s.process(g.out.data(), g.N, ratio, g.ctx);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        calls = g.s.lastPeriodCalls();
+        return (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+    };
+    for (unsigned rate : {48000u, 192000u}) {
+        const std::string path = toneWav(rate, 2, 2);
+        double worst = 0;
+        int most = 0;
+        for (int i = 0; i < 40; i++) {
+            Rig g;
+            ASSERT_TRUE(g.open(path));
+            g.s.setLoop(1, 0, 0);
+            const int left = 1 + i % 4;
+            ASSERT_TRUE(g.s.startPadded(-(int64_t)std::llround((g.N - left) * g.r), A::StartKind::REVEAL, g.r, g.N));
+            int calls = 0;
+            worst = std::max(worst, cost(g, g.r, calls));
+            most = std::max(most, calls);
+        }
+        std::printf("[ COST     ] %u Hz stereo, start with 1 to 4 frames left: %d calls, %.0f us at most\n", rate, most, worst);
+        unlink(path.c_str());
+    }
+    const std::string path = toneWav(192000, 2.5, 32);
+    for (int limit : {64, A::FEED_CALLS_MAX}) {
+        Rig g;
+        ASSERT_TRUE(g.open(path));
+        g.s.limitFeedCalls(limit);
+        g.s.setLoop(1, 0, 0);
+        g.s.start(0, A::StartKind::REVEAL);
+        double worst = 0, sum = 0;
+        int most = 0;
+        for (int k = 0; k < 220; k++) {
+            const double ratio = g.r * (1.0 + 200e-6 * std::sin(2.0 * M_PI * k / 100.0));
+            g.s.serviceWorker(g.ctx);
+            int calls = 0;
+            const double us = cost(g, ratio, calls);
+            worst = std::max(worst, us);
+            sum += us;
+            most = std::max(most, calls);
+            g.s.workerRunPending();
+            g.ctx.target += (int64_t)std::llround(g.N * ratio);
+        }
+        std::printf("[ COST     ] 192000 Hz 32 channels, limit %d: %d calls, %.0f us at most, %.0f on average\n", limit, most, worst, sum / 220);
+    }
+    unlink(path.c_str());
+}
+
+// AC9. The position constant, against the values of ade0d2a (measured there with denormals on, libsoxr
+// 0.1.3), and the processor's mode as it was before the call. That the arm is faster is not tested here.
+TEST(SoxrFeeding, PosConstantIsTheSameAndTheModeComesBack) {
+    struct { unsigned rate; double c; } const cases[] = {
+        {8000, 0.083329618113566539},
+        {22050, 0.22687447225155211},
+        {44100, 0.20745456513395766},
+        {48000, -2.0330524699536454},
+        {88200, -3.8556874322040358},
+        {96000, -4.0671451455054921},
+        {176400, -7.6902636643881124},
+        {192000, -8.1342902910109842},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.rate);
+        const std::string path = toneWav(c.rate, 1.5);
+#if defined(__SSE2__)
+        const unsigned was = _mm_getcsr();
+        for (unsigned mode : {was & ~0x8040u, was | 0x8040u}) {   // flush-to-zero and denormals-are-zero off, on
+            _mm_setcsr(mode);
+            Rig g;
+            ASSERT_TRUE(g.open(path));
+            EXPECT_EQ(_mm_getcsr() & 0x8040u, mode & 0x8040u);
+            EXPECT_NEAR(g.s.posConstant(), c.c, 1e-9);
+        }
+        _mm_setcsr(was);
+#endif
+        unlink(path.c_str());
     }
 }

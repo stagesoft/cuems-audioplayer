@@ -47,7 +47,7 @@ struct OscEvent {
 struct LogEvent {
     enum Type : uint8_t {
         CACHE_START, SEEK_PICKUP, RESYNC, HANDOVER_LATE, LOCKED, UNLOCKED, MTC_LOST, MTC_RETURN,
-        MTC_INVALID, FIFO_DRIFT, LP_MISMATCH, MODE, SEEK_FAILED, WRAP_FAILED, RESET_FAILED,
+        MTC_INVALID, FIFO_DRIFT, FIFO_STILL_OUT, SOUND_BEHIND, LP_MISMATCH, MODE, SEEK_FAILED, WRAP_FAILED, RESET_FAILED,
         TINY_LOOP, HEADER_SHORT, END, END_WAIT, SAFETY_END, STATS, PLAY_STOP_REFUSED,
         STOPONLOST_IGNORED, INVARIANT, PAST_END_START,
         DAY_REALIGN, DAY_UNRESOLVED, DAY_IMPLAUSIBLE,  // day alignment, logging 1-3
@@ -135,6 +135,8 @@ private:
     int64_t endEff() const;
     bool resolvePendingOffset();
     void setKind(AudioFstream::StartKind k) { lastKind_ = k; kindSeq_++; }
+    // A start decided here (GO, new offset, MTC return, re-enable, E10): E11 may restart once more
+    void allowFifoRestart() { fifoRestartAllowed_ = true; fifoStillLogged_ = false; }
 
     AudioFstream& engine_;
     unsigned outRate_, period_;
@@ -153,7 +155,14 @@ private:
     uint32_t kindSeq_ = 0;                              // bumped by every setKind()
     int settle_ = 0;
     int e10_ = 0;
-    bool fifoErrorOnce_ = false, safetyOnce_ = false, playStopWarned_ = false, stopOnLostWarned_ = false;
+    // E11 (1amfwm7qc41): the healthy band of the resampler's queue, and one restart for each start that
+    // PlayerCore itself decides. The engine's start events do not say who asked: past the head cache
+    // E11's own restart comes back from the worker as an OFFSET start.
+    double fifoLo_ = 0, fifoHi_ = 0;
+    bool fifoRestartAllowed_ = true, fifoStillLogged_ = false;
+    double playedSinceFifo_ = 0;                        // seconds of sound since E11's restart
+    bool behindLogged_ = false;                         // short periods told, once per start
+    bool safetyOnce_ = false, playStopWarned_ = false, stopOnLostWarned_ = false;
     bool invalidLogged_ = false;
     AudioFstream::LoopMode lastMode_ = AudioFstream::LoopMode::PENDING;
     std::atomic<uint64_t> modeWord_{0};

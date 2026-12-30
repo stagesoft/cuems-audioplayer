@@ -107,18 +107,55 @@ pair stays together; a video-only file next to an audio file of another length d
 gapless, MTC-locked loop with one period per file is rev 3 of 869ejxng3 + 1amfwm7e6cw
 (`cuems-RELATIONS/Plans/2026-10-19-audio-loop-varispeed-869ejxng3-1amfwm7e6cw.md`).
 
-**MKV is unsupported for AudioCues in the 869ejxng3 release (Ion, 2026-10-28)** — until the
-decode thread lands (ClickUp 1amfwm7fe42). The audio callback still demuxes and decodes in
-place; in a matroska file the audio packets sit between large video packets, so a callback
-occasionally reads past megabytes of video. Measured on test2 node01 (step 10, 30 Mb/s h264 +
-AAC mkv, 512-frame periods): one callback of 21.3 ms in 10 min (twice the 10.7 ms period →
-a jackd xrun) and 3.2 ms worst with a cold page cache (30 % of the period, over the 25 %
-budget). A cue on an mkv still plays and loops, but may click. Use mp4/mov/wav, or extract
-the audio. VideoCues on mkv are not affected (the videocomposer decodes in its own threads).
-JACK periods below 512 frames are unsupported for the same reason (same task).
+## The reserve: who reads the disk (1amfwm7qc8k + 1amfwm7fe42)
+
+The audio callback never touches the file. A worker thread owns the file, the decoder and the conversion buffer from
+`prepareFeed()` on, and writes decoded sound ahead of the callback in a ring (`src/decodedreserve.h`, one writer, one
+reader): **3 s** after the first second of the file, which has its own cache (`cache`, the *head*). A disk that stops for
+less than that is not heard. Until 0.0.3-17 the callback read and decoded by itself, and one pause of the disk of 20 ms
+cut the sound of **every** cue in the mix. Plan: `cuems-RELATIONS/Plans/2026-12-28-audioplayer-decode-thread-1amfwm7qc8k-1amfwm7fe42.md`.
+
+- **Pieces.** The ring holds the passes as a list of pieces (64), each closed with its reason: end of the file, cut at the
+  loop period, read error, no next pass. The worker goes back to the start by itself; a wrap is no longer a job.
+- **The callback's side** is `ringState`: HEAD (the head plays, the piece in front follows it), READING, LEAVING (the rest of
+  a piece is thrown away as it is written), NEXT, OUT. **From the moment a SEEK or RESET is posted the ring is OUT**, the
+  worker's alone, until the result of the *last* posted job is read (`postSeq`; a job stopped by `gen` does not count).
+- **A SEEK hands back as soon as its piece is open**, never waits for sound in it: with the ring full only the callback makes
+  room. The callback asks for 0.1 s after the target (`START_MIN_S`) before it starts, so a file read slower than it is
+  heard stays silent instead of stuttering.
+- **Waking.** The worker sleeps with the ring full, or with 3.25 s in hand counting the head of every pass behind the first
+  (`framesAhead()`: a loop of 1.01 s has 5 passes in hand and an almost empty ring); `fillWanted()` wakes it when 0.25 s is gone.
+- **Journal**: ERROR `the reserve ran out at <ms>: silent (waiting for the disk | the decoder is behind)`, then `sound back
+  after <n> ms`, in its place, not later; WARNING `the disk took <n> ms, <x> of 3.0 s left` when less than half is left.
+- **Same sound as before**: bit by bit at constant speed. While the lock loop corrects the speed the output differs by -99 dBFS
+  at most: soxr rounds differently when its input comes in blocks of other sizes (the old code against itself: -104).
+- **Tests**: `test_decodedreserve.cpp`, `test_reserve.cpp` (every block compared with a plain decode; the real thread held inside
+  a read). `cuems-RELATIONS/baselines/1amfwm7qc8k-disk-pause/faults/faults.py` puts wrong rules into the engine one by one and
+  says which test notices: run it after a change here.
+
+**MKV for AudioCues** was unsupported (Ion, 2026-10-28) because the callback read past megabytes of video between two audio
+packets (21.3 ms in one callback, 30 Mb/s file, test2 node01). With the reserve the callback reads nothing. **It becomes
+supported when AC7 of the plan has passed on that box**; until the plan says so, use mp4, mov or wav. JACK periods under 512
+frames are only measured, not supported.
 
 ## Field notes / gotchas
 
+- **The FIFO check (E11) and files over 88.2 kHz (1amfwm7qc41).** E11 (`playercore.cpp`) guards against a resampler queue
+  that grows without end. Until 0.0.3-16 it compared the queue with 241 +- 256, right only while file rate / JACK rate is
+  under 2: at 96, 176.4 and 192 kHz it restarted the sound in nearly every period, a buzz at the right time and length.
+  libsoxr adds a halving stage each time 1.01 x the ratio passes 2, 4, 8, and the healthy queue is
+  `241 + 360 (2^n - 1)`: 241, 601, 1321. At 96 and 192 kHz the ratio is exactly 2 or 4 and the lock loop's `u` moves it
+  across, so **the queue steps between two healthy levels**; never compare it with one value. The band is set in the
+  `PlayerCore` constructor; `SoxrFeeding.FifoLevelsByFileRate` fails if another libsoxr has other levels.
+  - E11 restarts the sound **once for each start that `PlayerCore` itself decides** (`allowFifoRestart()`: a GO, a new
+    offset, the MTC return, a re-enable, E10's correction; not a `/mtcfollow 1` repeated while it plays). Do not take that from the engine's start events: past the head cache E11's own restart comes back from the worker as `OFFSET`.
+  - Journal, all ERROR: `soxr input fifo drifting: <n> frames (healthy <lo> to <hi>), sound restarted`; `soxr input fifo
+    still out of band: ...`, the first time that the queue is out again after one second of sound since that restart (it may
+    be much later), once, no more restarts; `sound at least <x> ms behind: short periods`, once per start, when periods came
+    out 1 ms short in all (it can grow afterwards; the content is late until the next start, and neither `pos()` nor the
+    lock loop can see it).
+  - `process()` makes up to 1024 resampler calls to fill a period (265 seen). With 64, a start with 1 to 4 frames left in
+    its period, a stage added in a period's last frames and packets of 32 frames (24 channels or more) came out short.
 - **Compressed audio aborted at arm until 0.0.3-13 (2026-10-22).** cuems-mediadecoder's
   `createSwrContextExplicit()` copied into an uninitialised `AVChannelLayout`; `av_channel_layout_copy()`
   uninits its destination, so stack garbage reading as a CUSTOM layout was `free()`d. Every release since at
